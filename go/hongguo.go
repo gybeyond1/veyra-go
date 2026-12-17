@@ -189,17 +189,26 @@ func handleDetail(c *Ctx) {
 			vids = append(vids, v)
 		}
 	}
-	// 新版页面把可播分集放在 detail_page.seriesDetail.vid_list（字符串数组，不是对象数组）
+	// 新版页面 seriesDetail.vid_list 只是前几集预览（实测恒 3 集，episode_cnt 才是总集数），
+	// 不能当全集用：只留作 App 接口失败时的兜底，与 Node 版忽略 vid_list 的行为对齐。
 	sd := asMap(asMap(raw["detail_page"])["seriesDetail"])
+	var previewVids []string
+	seen := map[string]bool{}
+	for _, v := range vids {
+		seen[v] = true
+	}
 	for _, e := range asSlice(sd["vid_list"]) {
-		if v := asString(e); v != "" {
-			vids = append(vids, v)
+		if v := asString(e); v != "" && !seen[v] {
+			seen[v] = true
+			previewVids = append(previewVids, v)
 		}
 	}
 	album := false
-	if len(vids) == 0 {
+	episodeCnt := toInt(sd["episode_cnt"])
+	if len(vids) == 0 || (episodeCnt > 0 && len(vids) < episodeCnt) {
 		epEntries, meta, e := episodeVids(id)
-		if e == nil {
+		if e == nil && len(epEntries) > len(vids) {
+			vids = vids[:0]
 			for _, x := range epEntries {
 				vids = append(vids, x.ID)
 			}
@@ -209,6 +218,9 @@ func handleDetail(c *Ctx) {
 				}}}
 			}
 		}
+	}
+	if len(vids) == 0 {
+		vids = previewVids
 	}
 	if len(vids) == 0 && asMap(raw["detail_page"]) == nil {
 		jsonErr(c, 404, "没有这个剧集")

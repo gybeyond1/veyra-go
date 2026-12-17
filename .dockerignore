@@ -1,0 +1,12 @@
+.git
+.github
+.gitignore
+README.md
+docker-compose.yml
+data/
+app-update/
+*.log
+go/veyra-backend
+go/backend
+veyra-backend
+backend

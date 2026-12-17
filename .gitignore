@@ -1,0 +1,28 @@
+# 本地编译产物（Docker/CI 内编译，不进版本库）
+go/veyra-backend
+go/backend
+veyra-backend
+backend
+
+# 运行时数据
+data/
+*.json.bak
+app-update/
+
+# 日志与临时文件
+*.log
+__pycache__/
+.tmp/
+*.tmp
+
+# 环境与密钥（真实凭据走 GitHub Secrets / 本地保管，不进版本库）
+.env
+.env.*
+*.key
+*.pem
+*.p12
+
+# 编辑器
+.idea/
+.vscode/
+*.iml

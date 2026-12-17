@@ -147,6 +147,17 @@ func handleHuangguoProxy(c *Ctx) {
 	if ref != "" {
 		headers["Referer"] = ref
 	}
+	lowerPath := strings.ToLower(u.Path)
+	if method == "GET" && (strings.HasSuffix(lowerPath, ".ts") || strings.HasSuffix(lowerPath, ".mp4") ||
+		strings.HasSuffix(lowerPath, ".m4s") || strings.HasSuffix(lowerPath, ".flv")) {
+		if err := curlStream(c.W, c.R, raw, fetchOptions{
+			Headers: headers, Proxy: settingsStore.get().BackendProxy,
+			Timeout: 2 * time.Hour, Redirects: 5, Guard: true,
+		}); err != nil {
+			jsonErr(c, 502, err.Error())
+		}
+		return
+	}
 	var body []byte
 	if method == "POST" {
 		body = []byte(c.bodyString())
@@ -352,17 +363,13 @@ func handleSourcesStream(c *Ctx) {
 		headers["Range"] = rg
 	}
 	headers["Accept-Encoding"] = "identity"
-	fr, err := curlFetch(target, fetchOptions{Headers: headers, Proxy: settingsStore.get().BackendProxy, Timeout: 30 * time.Second, MaxBytes: 512 << 20})
-	if err != nil {
+	// 流式转发：大文件不进内存（旧实现 MaxBytes 512MB 全量读入）。
+	if err := curlStream(c.W, c.R, target, fetchOptions{
+		Headers: headers, Proxy: settingsStore.get().BackendProxy,
+		Timeout: 2 * time.Hour, Redirects: 5, Guard: true,
+	}); err != nil {
 		jsonErr(c, 502, err.Error())
-		return
 	}
-	ct := fr.Headers.Get("Content-Type")
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-	c.W.Header().Set("Content-Type", ct)
-	_, _ = c.W.Write(fr.Body)
 }
 
 func handleSourcesM3U8(c *Ctx) {

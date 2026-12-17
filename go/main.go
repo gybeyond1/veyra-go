@@ -68,13 +68,15 @@ func initStores() {
 	usersStore = newStore[map[string]*userRecord]("users.json", map[string]*userRecord{})
 	sessionsStore = newStore[map[string]*sessionRecord]("sessions.json", map[string]*sessionRecord{})
 	settingsStore = newStore[settingsData]("settings.json", settingsData{
-		RegisterOpen: cfg.RegisterOpen, DownloadChannels: map[string]bool{},
+		RegisterOpen: cfg.RegisterOpen, DownloadChannels: defaultDownloadChannels(),
 	})
+	_ = settingsStore.update(func(s *settingsData) error { normalizeSettings(s); return nil })
 	otpStore = newStore[otpData]("otp.json", otpData{})
 	devicesStore = newStore[devicesData]("devices.json", devicesData{
 		Devices: map[string]*deviceRecord{}, Commands: []*commandRecord{}, Revoked: map[string]*revokeRecord{},
 	})
 	downloadsStore = newStore[downloadsData]("downloads.json", downloadsData{Tasks: map[string]*downloadTask{}})
+	migrateLegacyStorages()
 	storagesStore = newStore[storagesData]("storages.json", storagesData{Storages: map[string]*storageRecord{}})
 	libraryStore = newStore[map[string]any]("library.json", map[string]any{})
 	reservStore = newStore[map[string]any]("reservations.json", map[string]any{})
@@ -83,22 +85,31 @@ func initStores() {
 
 func flushAll() {
 	if usersStore != nil {
-		_ = usersStore.flushLocked()
+		_ = usersStore.flush()
 	}
 	if sessionsStore != nil {
-		_ = sessionsStore.flushLocked()
+		_ = sessionsStore.flush()
+	}
+	if settingsStore != nil {
+		_ = settingsStore.flush()
+	}
+	if otpStore != nil {
+		_ = otpStore.flush()
 	}
 	if devicesStore != nil {
-		_ = devicesStore.flushLocked()
+		_ = devicesStore.flush()
 	}
 	if downloadsStore != nil {
-		_ = downloadsStore.flushLocked()
+		_ = downloadsStore.flush()
+	}
+	if storagesStore != nil {
+		_ = storagesStore.flush()
 	}
 	if libraryStore != nil {
-		_ = libraryStore.flushLocked()
+		_ = libraryStore.flush()
 	}
 	if reservStore != nil {
-		_ = reservStore.flushLocked()
+		_ = reservStore.flush()
 	}
 }
 

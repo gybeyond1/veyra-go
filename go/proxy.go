@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -174,8 +176,8 @@ func curlFetch(targetURL string, opts fetchOptions) (*fetchResult, error) {
 		}
 		args = append(args, cur)
 		cmd := exec.Command("curl", args...)
-		var out bytes.Buffer
-		cmd.Stdout = &out
+		out := &cappedBuffer{cap: opts.MaxBytes + (256 << 10)}
+		cmd.Stdout = out
 		cmd.Stderr = io.Discard
 		if err := cmd.Run(); err != nil {
 			return nil, err
@@ -214,11 +216,15 @@ func curlFetch(targetURL string, opts fetchOptions) (*fetchResult, error) {
 			if loc == "" {
 				return nil, fmt.Errorf("重定向无 Location")
 			}
+			base, berr := url.Parse(cur)
+			if berr != nil {
+				return nil, berr
+			}
 			next, err := url.Parse(loc)
 			if err != nil {
 				return nil, err
 			}
-			cur = next.String()
+			cur = base.ResolveReference(next).String()
 			continue
 		}
 		if len(respBody) > opts.MaxBytes {
@@ -317,3 +323,152 @@ var (
 func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 
 var _ = http.MethodGet
+
+// cappedBuffer 只保留 cap 字节，超出丢弃，避免大响应先全量进内存再截断。
+type cappedBuffer struct {
+	buf bytes.Buffer
+	cap int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if remain := c.cap - c.buf.Len(); remain > 0 {
+		if len(p) > remain {
+			c.buf.Write(p[:remain])
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+func (c *cappedBuffer) Bytes() []byte { return c.buf.Bytes() }
+
+// ---------- 流式转发（媒体代理专用，不全量进内存） ----------
+var streamSem = make(chan struct{}, 8)
+
+// curlStream 用 curl -i 流式转发：先读响应头，定状态/类型后 32KB 块边读边写边刷。
+// 重定向逐跳跟随（相对 Location 用 ResolveReference），每跳过 SSRF guard。
+func curlStream(w http.ResponseWriter, r *http.Request, targetURL string, opts fetchOptions) error {
+	select {
+	case streamSem <- struct{}{}:
+		defer func() { <-streamSem }()
+	case <-r.Context().Done():
+		return r.Context().Err()
+	}
+	if opts.Redirects <= 0 {
+		opts.Redirects = 5
+	}
+	cur := targetURL
+	for hop := 0; hop < opts.Redirects; hop++ {
+		if opts.Guard {
+			if _, err := assertPublicURL(cur); err != nil {
+				return err
+			}
+		}
+		args := []string{"-sS", "-i"}
+		if opts.Timeout > 0 {
+			args = append(args, "--max-time", fmt.Sprintf("%.0f", opts.Timeout.Seconds()))
+		}
+		if opts.Insecure {
+			args = append(args, "-k")
+		}
+		if opts.Proxy != "" {
+			args = append(args, "-x", opts.Proxy)
+		}
+		for k, v := range opts.Headers {
+			args = append(args, "-H", k+": "+v)
+		}
+		args = append(args, cur)
+		ctx := r.Context()
+		cmd := exec.CommandContext(ctx, "curl", args...)
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			return err
+		}
+		cmd.Stderr = io.Discard
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		br := bufio.NewReaderSize(stdout, 32<<10)
+		status, hdrs, herr := readHTTPHead(br)
+		if herr != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return herr
+		}
+		if status >= 300 && status < 400 && hdrs.Get("Location") != "" {
+			base, _ := url.Parse(cur)
+			next, perr := url.Parse(hdrs.Get("Location"))
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			if perr != nil || base == nil {
+				return fmt.Errorf("重定向 Location 无效")
+			}
+			cur = base.ResolveReference(next).String()
+			continue
+		}
+		for _, k := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+			if v := hdrs.Get(k); v != "" {
+				w.Header().Set(k, v)
+			}
+		}
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", "application/octet-stream")
+		}
+		w.WriteHeader(status)
+		flusher, _ := w.(http.Flusher)
+		buf := make([]byte, 32<<10)
+		for {
+			n, rerr := br.Read(buf)
+			if n > 0 {
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+					return nil // 客户端断开，正常收尾
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		_ = cmd.Wait()
+		return nil
+	}
+	return fmt.Errorf("重定向次数过多")
+}
+
+func readHTTPHead(br *bufio.Reader) (int, http.Header, error) {
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return 0, nil, err
+		}
+		parts := strings.Fields(strings.TrimSpace(line))
+		if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") {
+			return 0, nil, fmt.Errorf("上游响应头异常: %s", strings.TrimSpace(line))
+		}
+		status, _ := strconv.Atoi(parts[1])
+		hdrs := http.Header{}
+		for {
+			hl, err := br.ReadString('\n')
+			if err != nil {
+				return 0, nil, err
+			}
+			hl = strings.TrimRight(hl, "\r\n")
+			if hl == "" {
+				break
+			}
+			if i := strings.Index(hl, ":"); i > 0 {
+				hdrs.Add(strings.TrimSpace(hl[:i]), strings.TrimSpace(hl[i+1:]))
+			}
+		}
+		if status == 100 {
+			continue
+		}
+		return status, hdrs, nil
+	}
+}
+
+var _ = context.Background

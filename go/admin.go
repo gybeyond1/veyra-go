@@ -131,6 +131,18 @@ func handleAdminSetSettings(c *Ctx) {
 			return
 		}
 	}
+	if body.DownloadChannels != nil {
+		valid := map[string]bool{}
+		for _, ch := range downloadChannelNames {
+			valid[ch] = true
+		}
+		for ch := range body.DownloadChannels {
+			if !valid[ch] {
+				jsonErr(c, 400, "未知下载渠道: "+ch)
+				return
+			}
+		}
+	}
 	_ = settingsStore.update(func(s *settingsData) error {
 		if body.RegisterOpen != nil {
 			s.RegisterOpen = *body.RegisterOpen
@@ -146,11 +158,10 @@ func handleAdminSetSettings(c *Ctx) {
 				s.DownloadChannels[k] = v
 			}
 		}
-		if s.DownloadChannels == nil {
-			s.DownloadChannels = map[string]bool{}
-		}
+		normalizeSettings(s)
 		return nil
 	})
+	cfg.BackendProxy = settingsStore.get().BackendProxy
 	s := settingsStore.get()
 	jsonOK(c, map[string]any{
 		"ok": true, "registerOpen": s.RegisterOpen, "backendProxy": s.BackendProxy, "downloadChannels": s.DownloadChannels,

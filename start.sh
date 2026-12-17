@@ -1,15 +1,18 @@
 #!/bin/sh
-# 本地启动（非 Docker）：拉起 Go 签名器 + Go 后端。
-# 生产推荐 docker-entrypoint.sh（含 openhongguo-signer so 签名 + hongguo-fetch）。
-/app/hongguo-signer/hongguo-signer &
-SIGNER_PID=$!
-echo "[start] hongguo-signer pid=$SIGNER_PID"
-
-if [ -x ./veyra-backend ]; then
-  exec ./veyra-backend
-elif [ -x go/veyra-backend ]; then
-  exec go/veyra-backend
+# 本地启动（非 Docker）：拉起签名器 + Go 后端。路径按脚本所在目录解析，不写死 /app。
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SIGNER=""
+for cand in "$DIR/hongguo-signer/hongguo-signer" /opt/signer/bin/openhongguo-signer /app/hongguo-signer/hongguo-signer; do
+  if [ -x "$cand" ]; then SIGNER="$cand"; break; fi
+done
+if [ -n "$SIGNER" ]; then
+  "$SIGNER" &
+  echo "[start] signer pid=$! ($SIGNER)"
 else
-  echo "[start] 未找到 veyra-backend，请先构建：cd go && go build -o veyra-backend ." >&2
-  exit 1
+  echo "[start] !! 未找到签名器，取流会失败" >&2
 fi
+for cand in "$DIR/veyra-backend" "$DIR/go/veyra-backend" /app/veyra-backend; do
+  if [ -x "$cand" ]; then exec "$cand"; fi
+done
+echo "[start] 未找到 veyra-backend，请先构建：cd go && go build -o veyra-backend ." >&2
+exit 1

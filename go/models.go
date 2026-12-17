@@ -37,6 +37,35 @@ type settingsData struct {
 	DownloadChannels map[string]bool `json:"downloadChannels"`
 }
 
+var downloadChannelNames = []string{"mobile", "pad", "tv", "tvlegacy", "desktop", "linux", "linux-arm64", "ios"}
+
+func defaultDownloadChannels() map[string]bool {
+	m := make(map[string]bool, len(downloadChannelNames))
+	for _, ch := range downloadChannelNames {
+		m[ch] = true
+	}
+	return m
+}
+
+// normalizeSettings 补齐缺失渠道（存量 settings 只有部分渠道时其余默认开），剔除未知渠道。
+func normalizeSettings(s *settingsData) {
+	if s.DownloadChannels == nil {
+		s.DownloadChannels = map[string]bool{}
+	}
+	valid := map[string]bool{}
+	for _, ch := range downloadChannelNames {
+		valid[ch] = true
+		if _, ok := s.DownloadChannels[ch]; !ok {
+			s.DownloadChannels[ch] = true
+		}
+	}
+	for ch := range s.DownloadChannels {
+		if !valid[ch] {
+			delete(s.DownloadChannels, ch)
+		}
+	}
+}
+
 // ---------- OTP ----------
 type otpData struct {
 	Secret    string `json:"secret"`

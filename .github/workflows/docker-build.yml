@@ -1,17 +1,10 @@
 name: Build & Push Docker Image
 
-# veyra-go 独立后端项目的镜像构建链。
-# 推送到 main 或手动触发时，构建 linux/amd64 + linux/arm64 双平台镜像并推到 Docker Hub。
+# 无 DockerHub secrets 时：go job 照常构建/测试，双架构镜像只构建不推送；
+# 配了 DOCKERHUB_USERNAME/TOKEN 才登录并推送。
 on:
   push:
     branches: [main]
-    paths:
-      - 'go/**'
-      - 'fetch/**'
-      - 'Dockerfile'
-      - 'docker-entrypoint.sh'
-      - 'docker-compose.yml'
-      - '.github/workflows/docker-build.yml'
   workflow_dispatch:
     inputs:
       version:
@@ -23,40 +16,48 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  go:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: go vet / test / build (amd64+arm64)
+        working-directory: go
+        run: |
+          go vet ./...
+          go test ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/veyra-backend-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/veyra-backend-arm64 .
 
+  docker:
+    needs: go
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
       - name: Login to Docker Hub
+        if: env.DOCKERHUB_USERNAME != ''
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
       - name: Resolve backend version
         run: |
           VER="${{ github.event.inputs.version }}"
           if [ -z "$VER" ]; then VER="$(git rev-parse --short HEAD)"; fi
           echo "BACKEND_VERSION=$VER" >> "$GITHUB_ENV"
-
-      # context 为仓库根（go/、fetch/、静态资源都在根下），Dockerfile 路径无需改动。
-      # provenance: false —— NAS 上 Docker 20.10 老客户端解析不了 attestation manifest。
-      - name: Build and push (linux/amd64, linux/arm64)
+      - name: Build image (push only when secrets configured)
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/veyra-go:latest
-          cache-from: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/veyra-go:cache
-          cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/veyra-go:cache,mode=max
+          push: ${{ env.DOCKERHUB_USERNAME != '' }}
+          tags: ${{ env.DOCKERHUB_USERNAME != '' && format('{0}/veyra-go:latest', env.DOCKERHUB_USERNAME) || 'veyra-go:ci' }}
           provenance: false
           build-args: |
             VEYRA_BACKEND_VERSION=${{ env.BACKEND_VERSION }}

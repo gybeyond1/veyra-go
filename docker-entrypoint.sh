@@ -24,7 +24,8 @@ mark() { printf '%s' "$2" >"$STATE_DIR/$1" 2>/dev/null || true; }
 # 1) 播放签名服务（unidbg 跑 App 自带 so）
 mark signer starting
 if [ -x /opt/signer/bin/openhongguo-signer ]; then
-  /opt/signer/bin/openhongguo-signer >"$SIGNER_LOG" 2>&1 &
+  # signer JVM 堆上限：容器内存大头多半是它，不设上限会吃到几百 MB。
+  JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Xms32m -Xmx256m}" /opt/signer/bin/openhongguo-signer >"$SIGNER_LOG" 2>&1 &
 else
   mark signer missing
   echo "[start] !! 镜像里没有 /opt/signer/bin/openhongguo-signer，取流会失败"

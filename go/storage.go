@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -622,4 +624,104 @@ func handleAdminStorageList(c *Ctx) {
 		return
 	}
 	jsonOK(c, map[string]any{"storages": listStorages(c.query("userId"))})
+}
+
+// ---------- Node 存量 storages.json 迁移 ----------
+// Node 格式 {items:[{id,userId,name,type,host,port,secure,user,pass,share,path,
+// cleanup,address,localId,deviceId,deviceName,updatedAt}]}；Go 格式拆成
+// storages.json {storages:{id:record}} + storage-aux.json {id:aux}。
+// 启动时检测到 items 就转换落盘，原文件留 .node-backup，可回滚到 Node。
+type legacyStorageItem struct {
+	ID         string `json:"id"`
+	UserID     string `json:"userId"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	Secure     bool   `json:"secure"`
+	User       string `json:"user"`
+	Username   string `json:"username"`
+	Pass       string `json:"pass"`
+	Password   string `json:"password"`
+	Share      string `json:"share"`
+	Path       string `json:"path"`
+	Cleanup    *bool  `json:"cleanup"`
+	Address    string `json:"address"`
+	LocalID    string `json:"localId"`
+	DeviceID   string `json:"deviceId"`
+	DeviceName string `json:"deviceName"`
+	CreatedAt  int64  `json:"createdAt"`
+	UpdatedAt  int64  `json:"updatedAt"`
+}
+
+func migrateLegacyStorages() {
+	path := filepath.Join(cfg.DataDir, "storages.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var probe struct {
+		Items *[]legacyStorageItem `json:"items"`
+	}
+	if json.Unmarshal(b, &probe) != nil || probe.Items == nil {
+		return // 已是 Go 格式或损坏（损坏由 store 留档处理）
+	}
+	data := storagesData{Storages: map[string]*storageRecord{}}
+	aux := map[string]*storageAux{}
+	auxPath := filepath.Join(cfg.DataDir, "storage-aux.json")
+	if ab, err := os.ReadFile(auxPath); err == nil {
+		_ = json.Unmarshal(ab, &aux)
+		if aux == nil {
+			aux = map[string]*storageAux{}
+		}
+	}
+	for _, it := range *probe.Items {
+		if it.ID == "" {
+			continue
+		}
+		user := it.User
+		if user == "" {
+			user = it.Username
+		}
+		pass := it.Pass
+		if pass == "" {
+			pass = it.Password
+		}
+		cleanup := true
+		if it.Cleanup != nil {
+			cleanup = *it.Cleanup
+		}
+		addr := it.Address
+		if addr == "" {
+			addr = makeStorageAddress(it.Type, it.Host, it.Port, it.Secure, it.Share, it.Path)
+		}
+		created := it.CreatedAt
+		if created == 0 {
+			created = it.UpdatedAt
+		}
+		data.Storages[it.ID] = &storageRecord{
+			ID: it.ID, UserID: it.UserID, Name: it.Name, Type: it.Type, URL: addr,
+			Username: user, Password: pass, Cleanup: cleanup, CreatedAt: created,
+		}
+		if _, exists := aux[it.ID]; !exists {
+			aux[it.ID] = &storageAux{
+				Host: it.Host, Port: it.Port, Secure: it.Secure, Share: it.Share, Path: it.Path,
+				LocalID: it.LocalID, DeviceID: it.DeviceID, DeviceName: it.DeviceName,
+				Address: addr, UpdatedAt: it.UpdatedAt,
+			}
+		}
+	}
+	backup := path + ".node-backup"
+	if _, err := os.Stat(backup); err != nil {
+		_ = os.WriteFile(backup, b, 0o600)
+	}
+	if err := writeJSONAtomic(auxPath, aux); err != nil {
+		log.Printf("[storages] 迁移写 storage-aux.json 失败: %v（保留 Node 原文件）", err)
+		return
+	}
+	if err := writeJSONAtomic(path, data); err != nil {
+		log.Printf("[storages] 迁移写 storages.json 失败: %v", err)
+		return
+	}
+	log.Printf("[storages] 已迁移 Node 存量远程存储 %d 条（原文件留档 %s）", len(data.Storages), backup)
 }

@@ -18,7 +18,7 @@ import (
 )
 
 // 下载模块：任务 CRUD、异步下载/解密/合并、本地导入、下发到设备或存储。
-// 务实实现：每集串行下载，合并只做 ffmpeg -c copy（不做逐集转码兜底，见 mergeAsync 注释）。
+// 务实实现：每集 4 路并发下载；合并先 -c copy，失败逐集转码归一化再拼。
 
 var (
 	dlCtrlMu       sync.Mutex
@@ -471,10 +471,15 @@ func runDownload(id string) {
 	}
 	_ = os.MkdirAll(dir, 0o755)
 
-	for i := range eps {
+	// 并发下载（4 路）：集与集文件互不相干，进度更新走 store 锁。
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	processEpisode := func(i int) {
+		defer wg.Done()
+		defer func() { <-sem }()
 		idx := eps[i].Index
 		if eps[i].OK {
-			continue
+			return
 		}
 		// 任务可能已被删除/取消。
 		active := false
@@ -502,7 +507,7 @@ func runDownload(id string) {
 		}
 		if u == "" {
 			markEpisodeFailed(id, idx, "无可用播放地址")
-			continue
+			return
 		}
 		updateTask(id, func(t *downloadTask) {
 			if e := findEp(t, idx); e != nil {
@@ -524,7 +529,7 @@ func runDownload(id string) {
 		candidates := append([]string{u}, alts...)
 		for _, cand := range candidates {
 			if cand == "" {
-				continue
+				return
 			}
 			if dlErr = curlDownload(cand, targetPath); dlErr == nil {
 				break
@@ -532,20 +537,20 @@ func runDownload(id string) {
 		}
 		if dlErr != nil {
 			markEpisodeFailed(id, idx, dlErr.Error())
-			continue
+			return
 		}
 		if useEnc {
 			if err := decryptFile(encPath, finalPath, key); err != nil {
 				_ = os.Remove(encPath)
 				markEpisodeFailed(id, idx, err.Error())
-				continue
+				return
 			}
 			_ = os.Remove(encPath)
 		}
 		st, err := os.Stat(finalPath)
 		if err != nil || st.Size() <= 0 {
 			markEpisodeFailed(id, idx, "下载文件为空")
-			continue
+			return
 		}
 		updateTask(id, func(t *downloadTask) {
 			if e := findEp(t, idx); e != nil {
@@ -566,6 +571,15 @@ func runDownload(id string) {
 			t.Progress.Detail = fmt.Sprintf("已下载 %d/%d 集", done, total)
 		})
 	}
+	for i := range eps {
+		if eps[i].OK {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go processEpisode(i)
+	}
+	wg.Wait()
 
 	cleanEncFiles(dir)
 	okCount := 0
@@ -628,8 +642,13 @@ func mergeAsync(id string, keep bool) {
 	files := make([]string, 0, len(indices))
 	for _, idx := range indices {
 		p := filepath.Join(dir, epName(idx))
-		if _, err := os.Stat(p); err == nil {
-			files = append(files, p)
+		if _, err := os.Stat(p); err != nil && localImport {
+			p = findLocalEpFile(dir, idx)
+		}
+		if p != "" {
+			if _, err := os.Stat(p); err == nil {
+				files = append(files, p)
+			}
 		}
 	}
 	if len(files) == 0 {
@@ -649,18 +668,12 @@ func mergeAsync(id string, keep bool) {
 	}
 	defer os.Remove(listPath)
 
-	// 简化：只做 -c copy 无损拼接；原 Node 版在编码/分辨率不一致时会逐集转码再拼接，
-	// 这里不做该兜底，失败会保留错误供用户查看（可再点合并重试）。
-	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", out)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
+	// 先 -c copy 无损拼接；编码/分辨率不一致失败时逐集转码归一化再拼（Node 版同款兜底）。
+	if err := ffmpegConcatCopy(listPath, out); err != nil {
+		if ferr := mergeWithNormalize(dir, files, out); ferr != nil {
+			failMerge(id, ferr.Error())
+			return
 		}
-		failMerge(id, msg)
-		return
 	}
 	// 本地导入任务的原文件是用户的，无论 keep 与否都不删。
 	if !keep && !localImport {
@@ -1344,4 +1357,77 @@ func handleAdminDispatch(c *Ctx) {
 		return
 	}
 	jsonOK(c, result)
+}
+
+func ffmpegConcatCopy(listPath, out string) error {
+	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", out)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("%s", msg)
+	}
+	return nil
+}
+
+func probeVideoSize(file string) (int, int) {
+	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=width,height", "-of", "csv=p=0", file).Output()
+	if err != nil {
+		return 720, 1280
+	}
+	parts := strings.Split(strings.TrimSpace(string(out)), ",")
+	if len(parts) != 2 {
+		return 720, 1280
+	}
+	w, _ := strconv.Atoi(strings.TrimSpace(parts[0]))
+	h, _ := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if w <= 0 || h <= 0 {
+		return 720, 1280
+	}
+	return w - w%2, h - h%2
+}
+
+// mergeWithNormalize 逐集转 H.264/AAC、统一到首集分辨率（等比缩放+黑边补齐）、
+// 30fps/yuv420p，再 concat copy。慢但编码不一致也能拼。
+func mergeWithNormalize(dir string, files []string, out string) error {
+	w, h := probeVideoSize(files[0])
+	tmpDir, err := os.MkdirTemp(dir, ".merge-norm-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	segs := make([]string, 0, len(files))
+	vf := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p", w, h, w, h)
+	for i, f := range files {
+		seg := filepath.Join(tmpDir, fmt.Sprintf("seg%04d.mp4", i))
+		cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", f,
+			"-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+			"-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+			"-video_track_timescale", "90000", seg)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			msg := strings.TrimSpace(stderr.String())
+			if msg == "" {
+				msg = err.Error()
+			}
+			return fmt.Errorf("转码归一化失败（第 %d 个文件）: %s", i+1, msg)
+		}
+		segs = append(segs, seg)
+	}
+	listPath := filepath.Join(tmpDir, "list.txt")
+	var b strings.Builder
+	b.WriteString("ffconcat version 1.0\n")
+	for _, f := range segs {
+		ff := strings.ReplaceAll(filepath.ToSlash(f), "'", `'\''`)
+		b.WriteString("file '" + ff + "'\n")
+	}
+	if err := os.WriteFile(listPath, []byte(b.String()), 0o644); err != nil {
+		return err
+	}
+	return ffmpegConcatCopy(listPath, out)
 }

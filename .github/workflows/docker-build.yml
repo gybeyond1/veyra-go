@@ -36,10 +36,11 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      HAS_DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Login to Docker Hub
-        if: env.DOCKERHUB_USERNAME != ''
+        if: env.DOCKERHUB_USERNAME != '' && env.HAS_DOCKERHUB_TOKEN == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -56,8 +57,8 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ env.DOCKERHUB_USERNAME != '' }}
-          tags: ${{ env.DOCKERHUB_USERNAME != '' && format('{0}/veyra-go:latest', env.DOCKERHUB_USERNAME) || 'veyra-go:ci' }}
+          push: ${{ env.DOCKERHUB_USERNAME != '' && env.HAS_DOCKERHUB_TOKEN == 'true' }}
+          tags: ${{ env.DOCKERHUB_USERNAME != '' && env.HAS_DOCKERHUB_TOKEN == 'true' && format('{0}/veyra-go:latest', env.DOCKERHUB_USERNAME) || 'veyra-go:ci' }}
           provenance: false
           build-args: |
             VEYRA_BACKEND_VERSION=${{ env.BACKEND_VERSION }}

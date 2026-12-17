@@ -372,36 +372,39 @@ func saveStorage(userID string, body map[string]any) (map[string]any, error) {
 		}
 	}
 
-	newID := ""
-	if err := storagesStore.update(func(d *storagesData) error {
-		if d.Storages == nil {
-			d.Storages = map[string]*storageRecord{}
-		}
-		if !isEdit {
-			count := 0
+	if !isEdit {
+		count := 0
+		storagesStore.view(func(d *storagesData) {
 			for _, s := range d.Storages {
 				if s != nil && s.UserID == userID {
 					count++
 				}
 			}
-			if count >= 40 {
-				return fmt.Errorf("最多保存 40 个存储")
-			}
-			rec.ID = "s_" + randHex(6)
-			rec.UserID = userID
+		})
+		if count >= 40 {
+			return nil, fmt.Errorf("最多保存 40 个存储")
 		}
-		newID = rec.ID
+		rec.ID = "s_" + randHex(6)
+		rec.UserID = userID
+	}
+	aux.UpdatedAt = nowMs()
+	aux.Address = makeStorageAddress(rec.Type, aux.Host, aux.Port, aux.Secure, aux.Share, aux.Path)
+	rec.URL = aux.Address
+	// aux 先落盘、storages 后落盘：storages.json 的双格式 Marshal 要读 aux 拼
+	// Node 版 items，顺序反了 items 里就是上一版的 host/port（回滚即错位）。
+	_ = storageAuxStore.update(func(m *map[string]*storageAux) error {
+		(*m)[rec.ID] = aux
+		return nil
+	})
+	if err := storagesStore.update(func(d *storagesData) error {
+		if d.Storages == nil {
+			d.Storages = map[string]*storageRecord{}
+		}
 		d.Storages[rec.ID] = rec
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-	aux.UpdatedAt = nowMs()
-	aux.Address = makeStorageAddress(rec.Type, aux.Host, aux.Port, aux.Secure, aux.Share, aux.Path)
-	_ = storageAuxStore.update(func(m *map[string]*storageAux) error {
-		(*m)[newID] = aux
-		return nil
-	})
 	return publicStorageView(rec, aux), nil
 }
 
@@ -422,6 +425,163 @@ func removeStorage(id, userID string) bool {
 		})
 	}
 	return removed
+}
+
+// syncDeviceStorages 手机心跳带上来的远程存储配置：整组替换这台设备名下的条目，
+// 设备上删掉的这里也跟着消失（原版 storages.js syncDevice）。
+// 同一个 localId 在账号里只留一条：手机重装/换机后从后端恢复再上报时沿用原来的 id，
+// 否则每重装一次就凭空多出一份重复配置。设备端不回传密码时沿用上次的。
+func syncDeviceStorages(deviceID, userID, deviceName string, remotes []any) {
+	ensureStorageAux()
+	if remotes == nil {
+		return
+	}
+	if len(remotes) > 20 {
+		remotes = remotes[:20]
+	}
+	type entry struct {
+		rec *storageRecord
+		aux *storageAux
+	}
+	var entries []entry
+	keep := map[string]bool{}
+	// 先在锁外把上报条目规范化并定 id（要查存量 localId 映射）
+	existingByLocal := map[string]string{} // localId -> id（仅设备上报过的条目）
+	existingPass := map[string]string{}    // id -> 旧密码
+	storagesStore.view(func(d *storagesData) {
+		for id, r := range d.Storages {
+			if r != nil && r.UserID == userID {
+				existingPass[id] = r.Password
+			}
+		}
+	})
+	storageAuxStore.view(func(m *map[string]*storageAux) {
+		for id, a := range *m {
+			if a != nil && a.LocalID != "" && a.DeviceID != "" {
+				if _, ok := existingPass[id]; ok {
+					existingByLocal[a.LocalID] = id
+				}
+			}
+		}
+	})
+	for _, raw := range remotes {
+		body := asMap(raw)
+		if body == nil {
+			continue
+		}
+		rec, aux, err := normalizeStorage(body)
+		if err != nil {
+			log.Printf("[storages] 设备 %s 的存储配置无效: %v", deviceID, err)
+			continue
+		}
+		localID := stText(body["id"], 40)
+		if localID == "" {
+			localID = randHex(4)
+		}
+		id := existingByLocal[localID]
+		if id == "" {
+			id = "d_" + deviceID + "_" + localID
+			if len(id) > 120 {
+				id = id[:120]
+			}
+		}
+		if rec.Password == "" {
+			rec.Password = existingPass[id]
+		}
+		rec.ID = id
+		rec.UserID = userID
+		rec.URL = aux.Address
+		aux.LocalID = localID
+		aux.DeviceID = deviceID
+		aux.DeviceName = stText(deviceName, 40)
+		aux.UpdatedAt = nowMs()
+		keep[id] = true
+		entries = append(entries, entry{rec: rec, aux: aux})
+	}
+	// aux 先行（同 saveStorage：双格式 Marshal 读 aux 拼 items）
+	_ = storageAuxStore.update(func(m *map[string]*storageAux) error {
+		for _, e := range entries {
+			(*m)[e.rec.ID] = e.aux
+		}
+		return nil
+	})
+	var stale []string
+	_ = storagesStore.update(func(d *storagesData) error {
+		if d.Storages == nil {
+			d.Storages = map[string]*storageRecord{}
+		}
+		for _, e := range entries {
+			if old := d.Storages[e.rec.ID]; old != nil && old.CreatedAt != 0 {
+				e.rec.CreatedAt = old.CreatedAt
+			}
+			d.Storages[e.rec.ID] = e.rec
+		}
+		return nil
+	})
+	// 这台设备名下、这次没上报的（设备上删了）清掉
+	storageAuxStore.view(func(m *map[string]*storageAux) {
+		for id, a := range *m {
+			if a != nil && a.DeviceID == deviceID && !keep[id] {
+				stale = append(stale, id)
+			}
+		}
+	})
+	if len(stale) > 0 {
+		// 只删本账号的：设备换绑后旧账号同 deviceId 的条目不归这次同步管辖范围之外？
+		// 原版按 deviceId+userId 双条件删，这里同样先过滤账号再删。
+		var mine []string
+		storagesStore.view(func(d *storagesData) {
+			for _, id := range stale {
+				if r := d.Storages[id]; r != nil && r.UserID == userID {
+					mine = append(mine, id)
+				}
+			}
+		})
+		if len(mine) > 0 {
+			_ = storagesStore.update(func(d *storagesData) error {
+				for _, id := range mine {
+					delete(d.Storages, id)
+				}
+				return nil
+			})
+			_ = storageAuxStore.update(func(m *map[string]*storageAux) error {
+				for _, id := range mine {
+					delete(*m, id)
+				}
+				return nil
+			})
+			// aux 删完再刷一次 storages，让双格式 items 与最终状态一致
+			_ = storagesStore.flush()
+		}
+	}
+}
+
+// deleteUserStorages 删用户时连带清掉他的远程存储（含口令与 aux）。
+func deleteUserStorages(userID string) {
+	ensureStorageAux()
+	var ids []string
+	if storagesStore != nil {
+		_ = storagesStore.update(func(d *storagesData) error {
+			for id, r := range d.Storages {
+				if r != nil && r.UserID == userID {
+					ids = append(ids, id)
+					delete(d.Storages, id)
+				}
+			}
+			return nil
+		})
+	}
+	if len(ids) > 0 {
+		_ = storageAuxStore.update(func(m *map[string]*storageAux) error {
+			for _, id := range ids {
+				delete(*m, id)
+			}
+			return nil
+		})
+		if storagesStore != nil {
+			_ = storagesStore.flush()
+		}
+	}
 }
 
 // remotePayload 把存储配置打包成设备端 RemoteStore 认识的字段（供设备中转用）。
@@ -626,11 +786,19 @@ func handleAdminStorageList(c *Ctx) {
 	jsonOK(c, map[string]any{"storages": listStorages(c.query("userId"))})
 }
 
-// ---------- Node 存量 storages.json 迁移 ----------
+// ---------- storages.json 双格式（回滚兼容） ----------
 // Node 格式 {items:[{id,userId,name,type,host,port,secure,user,pass,share,path,
-// cleanup,address,localId,deviceId,deviceName,updatedAt}]}；Go 格式拆成
-// storages.json {storages:{id:record}} + storage-aux.json {id:aux}。
-// 启动时检测到 items 就转换落盘，原文件留 .node-backup，可回滚到 Node。
+// cleanup,address,localId,deviceId,deviceName,updatedAt}]}；
+// Go 内部拆成 storages 记录 + storage-aux.json 的扩展字段。
+//
+// 回滚兼容做法：storages.json 落盘时同时写两个键——
+//
+//	{"items":[...Node 格式...], "storages":{...Go 格式...}}
+//
+// Node 版只认 items、Go 版只认 storages，同一份数据目录两版来回切都不丢。
+// 若回滚期间 Node 改过数据，items 与 storages 就会不一致；Go 下次启动时
+// migrateLegacyStorages 检测到分歧就以 items 为准重建（Go 自己的双写是
+// 单文件原子替换，不可能写出不一致的一对，分歧只可能来自 Node/手工编辑）。
 type legacyStorageItem struct {
 	ID         string `json:"id"`
 	UserID     string `json:"userId"`
@@ -640,9 +808,9 @@ type legacyStorageItem struct {
 	Port       int    `json:"port"`
 	Secure     bool   `json:"secure"`
 	User       string `json:"user"`
-	Username   string `json:"username"`
+	Username   string `json:"username,omitempty"`
 	Pass       string `json:"pass"`
-	Password   string `json:"password"`
+	Password   string `json:"password,omitempty"`
 	Share      string `json:"share"`
 	Path       string `json:"path"`
 	Cleanup    *bool  `json:"cleanup"`
@@ -650,10 +818,151 @@ type legacyStorageItem struct {
 	LocalID    string `json:"localId"`
 	DeviceID   string `json:"deviceId"`
 	DeviceName string `json:"deviceName"`
-	CreatedAt  int64  `json:"createdAt"`
+	CreatedAt  int64  `json:"createdAt,omitempty"`
 	UpdatedAt  int64  `json:"updatedAt"`
 }
 
+// auxSnapshotLocked 拼 items 用的 aux 快照。优先内存 store（与当前状态一致），
+// 启动迁移期 store 还没建则读 storage-aux.json 文件。
+// 锁序：调用方可能正持有 storages 锁，这里再取 aux 锁；全仓没有反向嵌套
+// （save/sync 都是先 aux 后 storages 顺序落盘、collect 是顺序 view），不会死锁。
+func auxSnapshot() map[string]*storageAux {
+	out := map[string]*storageAux{}
+	if storageAuxStore != nil {
+		storageAuxStore.view(func(m *map[string]*storageAux) {
+			for id, a := range *m {
+				if a != nil {
+					cp := *a
+					out[id] = &cp
+				}
+			}
+		})
+		return out
+	}
+	if cfg.DataDir != "" {
+		_ = readJSON(filepath.Join(cfg.DataDir, "storage-aux.json"), &out)
+		if out == nil {
+			out = map[string]*storageAux{}
+		}
+	}
+	return out
+}
+
+func (d storagesData) legacyItems() []legacyStorageItem {
+	aux := auxSnapshot()
+	items := make([]legacyStorageItem, 0, len(d.Storages))
+	for id, r := range d.Storages {
+		if r == nil {
+			continue
+		}
+		a := aux[id]
+		if a == nil {
+			a = &storageAux{}
+		}
+		addr := a.Address
+		if addr == "" {
+			addr = r.URL
+		}
+		if addr == "" {
+			addr = makeStorageAddress(r.Type, a.Host, a.Port, a.Secure, a.Share, a.Path)
+		}
+		cleanup := r.Cleanup
+		items = append(items, legacyStorageItem{
+			ID: id, UserID: r.UserID, Name: r.Name, Type: r.Type,
+			Host: a.Host, Port: a.Port, Secure: a.Secure,
+			User: r.Username, Pass: r.Password, Share: a.Share, Path: a.Path,
+			Cleanup: &cleanup, Address: addr, LocalID: a.LocalID,
+			DeviceID: a.DeviceID, DeviceName: a.DeviceName,
+			CreatedAt: r.CreatedAt, UpdatedAt: a.UpdatedAt,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].UpdatedAt != items[j].UpdatedAt {
+			return items[i].UpdatedAt < items[j].UpdatedAt
+		}
+		return items[i].ID < items[j].ID
+	})
+	return items
+}
+
+// MarshalJSON 双写 items + storages（见上方回滚兼容说明）。
+func (d storagesData) MarshalJSON() ([]byte, error) {
+	type rawStorages struct {
+		Items    []legacyStorageItem       `json:"items"`
+		Storages map[string]*storageRecord `json:"storages"`
+	}
+	storages := d.Storages
+	if storages == nil {
+		storages = map[string]*storageRecord{}
+	}
+	return json.Marshal(rawStorages{Items: d.legacyItems(), Storages: storages})
+}
+
+// UnmarshalJSON 认 storages 键；只有 items（纯 Node 文件）时由 items 构建记录，
+// aux 部分由 migrateLegacyStorages 在建 store 前补齐。
+func (d *storagesData) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		Items    []legacyStorageItem       `json:"items"`
+		Storages map[string]*storageRecord `json:"storages"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	if raw.Storages != nil {
+		d.Storages = raw.Storages
+		return nil
+	}
+	d.Storages = map[string]*storageRecord{}
+	for _, it := range raw.Items {
+		rec, _ := legacyItemToRecord(it)
+		if rec != nil {
+			d.Storages[rec.ID] = rec
+		}
+	}
+	return nil
+}
+
+func legacyItemToRecord(it legacyStorageItem) (*storageRecord, *storageAux) {
+	if it.ID == "" {
+		return nil, nil
+	}
+	user := it.User
+	if user == "" {
+		user = it.Username
+	}
+	pass := it.Pass
+	if pass == "" {
+		pass = it.Password
+	}
+	cleanup := true
+	if it.Cleanup != nil {
+		cleanup = *it.Cleanup
+	}
+	addr := it.Address
+	if addr == "" {
+		addr = makeStorageAddress(it.Type, it.Host, it.Port, it.Secure, it.Share, it.Path)
+	}
+	created := it.CreatedAt
+	if created == 0 {
+		created = it.UpdatedAt
+	}
+	rec := &storageRecord{
+		ID: it.ID, UserID: it.UserID, Name: it.Name, Type: it.Type, URL: addr,
+		Username: user, Password: pass, Cleanup: cleanup, CreatedAt: created,
+	}
+	aux := &storageAux{
+		Host: it.Host, Port: it.Port, Secure: it.Secure, Share: it.Share, Path: it.Path,
+		LocalID: it.LocalID, DeviceID: it.DeviceID, DeviceName: it.DeviceName,
+		Address: addr, UpdatedAt: it.UpdatedAt,
+	}
+	return rec, aux
+}
+
+// migrateLegacyStorages 启动时对账 storages.json：
+//   - 只有 items（Node 存量/回滚后 Node 重写过）：以 items 为准重建 Go 记录 + aux，
+//     原文件留 .node-backup；
+//   - items 与 storages 都在但不一致（回滚期间 Node 改过）：同样以 items 为准；
+//   - 两者一致或只有 storages（旧 Go 格式）：不动，之后每次落盘自动补成双格式。
 func migrateLegacyStorages() {
 	path := filepath.Join(cfg.DataDir, "storages.json")
 	b, err := os.ReadFile(path)
@@ -661,55 +970,62 @@ func migrateLegacyStorages() {
 		return
 	}
 	var probe struct {
-		Items *[]legacyStorageItem `json:"items"`
+		Items    *[]legacyStorageItem      `json:"items"`
+		Storages map[string]*storageRecord `json:"storages"`
 	}
 	if json.Unmarshal(b, &probe) != nil || probe.Items == nil {
 		return // 已是 Go 格式或损坏（损坏由 store 留档处理）
 	}
+	auxPath := filepath.Join(cfg.DataDir, "storage-aux.json")
+	existingAux := map[string]*storageAux{}
+	_ = readJSON(auxPath, &existingAux)
+	if existingAux == nil {
+		existingAux = map[string]*storageAux{}
+	}
+	if probe.Storages != nil {
+		// 双格式：比对 items 与 storages+aux 是否一致，一致就什么都不做。
+		current := storagesData{Storages: probe.Storages}
+		// legacyItems 读 auxSnapshot：迁移期 storageAuxStore 未建，走文件，与 existingAux 同源。
+		want, _ := json.Marshal(current.legacyItems())
+		gotItems := append([]legacyStorageItem(nil), (*probe.Items)...)
+		sort.Slice(gotItems, func(i, j int) bool {
+			if gotItems[i].UpdatedAt != gotItems[j].UpdatedAt {
+				return gotItems[i].UpdatedAt < gotItems[j].UpdatedAt
+			}
+			return gotItems[i].ID < gotItems[j].ID
+		})
+		// Node 写 items 时没有 createdAt/username/password 字段，比对前抹掉差异字段。
+		for i := range gotItems {
+			gotItems[i].Username = ""
+			gotItems[i].Password = ""
+			gotItems[i].CreatedAt = 0
+		}
+		got, _ := json.Marshal(gotItems)
+		// createdAt 只在 Go 侧有：把 want 里的也抹掉再比（omitempty，置 0 即消失）。
+		var wantItems []legacyStorageItem
+		_ = json.Unmarshal(want, &wantItems)
+		for i := range wantItems {
+			wantItems[i].CreatedAt = 0
+		}
+		want, _ = json.Marshal(wantItems)
+		if string(want) == string(got) {
+			return
+		}
+		log.Printf("[storages] storages.json 的 items 与 storages 不一致（回滚期间 Node 改过），以 items 为准重建")
+	}
 	data := storagesData{Storages: map[string]*storageRecord{}}
 	aux := map[string]*storageAux{}
-	auxPath := filepath.Join(cfg.DataDir, "storage-aux.json")
-	if ab, err := os.ReadFile(auxPath); err == nil {
-		_ = json.Unmarshal(ab, &aux)
-		if aux == nil {
-			aux = map[string]*storageAux{}
-		}
-	}
 	for _, it := range *probe.Items {
-		if it.ID == "" {
+		rec, a := legacyItemToRecord(it)
+		if rec == nil {
 			continue
 		}
-		user := it.User
-		if user == "" {
-			user = it.Username
+		// Go 侧独有的 createdAt 若还在就保留，别被 Node 的 updatedAt 冲掉。
+		if old := probe.Storages[it.ID]; old != nil && old.CreatedAt != 0 {
+			rec.CreatedAt = old.CreatedAt
 		}
-		pass := it.Pass
-		if pass == "" {
-			pass = it.Password
-		}
-		cleanup := true
-		if it.Cleanup != nil {
-			cleanup = *it.Cleanup
-		}
-		addr := it.Address
-		if addr == "" {
-			addr = makeStorageAddress(it.Type, it.Host, it.Port, it.Secure, it.Share, it.Path)
-		}
-		created := it.CreatedAt
-		if created == 0 {
-			created = it.UpdatedAt
-		}
-		data.Storages[it.ID] = &storageRecord{
-			ID: it.ID, UserID: it.UserID, Name: it.Name, Type: it.Type, URL: addr,
-			Username: user, Password: pass, Cleanup: cleanup, CreatedAt: created,
-		}
-		if _, exists := aux[it.ID]; !exists {
-			aux[it.ID] = &storageAux{
-				Host: it.Host, Port: it.Port, Secure: it.Secure, Share: it.Share, Path: it.Path,
-				LocalID: it.LocalID, DeviceID: it.DeviceID, DeviceName: it.DeviceName,
-				Address: addr, UpdatedAt: it.UpdatedAt,
-			}
-		}
+		data.Storages[it.ID] = rec
+		aux[it.ID] = a
 	}
 	backup := path + ".node-backup"
 	if _, err := os.Stat(backup); err != nil {
@@ -719,6 +1035,7 @@ func migrateLegacyStorages() {
 		log.Printf("[storages] 迁移写 storage-aux.json 失败: %v（保留 Node 原文件）", err)
 		return
 	}
+	// 写双格式：MarshalJSON 读 aux 文件（store 未建）拼 items，与刚写的 aux 一致。
 	if err := writeJSONAtomic(path, data); err != nil {
 		log.Printf("[storages] 迁移写 storages.json 失败: %v", err)
 		return

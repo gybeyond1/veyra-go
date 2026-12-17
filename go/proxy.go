@@ -104,6 +104,22 @@ func isPrivateHostname(host string) bool {
 
 var reNonStdIP = regexp.MustCompile(`^[0-9xX.]+$`)
 
+// isLiteralPrivateHost 只判字面地址（IP/localhost/内网后缀），不做 DNS 解析。
+// 媒体令牌已用主机集合限死目标，再叠 DNS guard 会被 fake-IP 环境（198.18/15）
+// 误杀正常 CDN；但清单里塞进来的字面内网地址必须拒，不能当跳板。
+func isLiteralPrivateHost(host string) bool {
+	h := strings.ToLower(strings.Trim(host, "[]"))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal") || strings.HasSuffix(h, ".lan") ||
+		strings.HasSuffix(h, ".home.arpa") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return isPrivateIP(ip)
+	}
+	return reNonStdIP.MatchString(h)
+}
+
 // assertPublicURL 只放行公网 http/https。
 func assertPublicURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
@@ -266,15 +282,18 @@ func parseHeaders(h http.Header, raw []byte) {
 }
 
 type fetchOptions struct {
-	Method    string
-	Headers   map[string]string
-	Body      []byte
-	Proxy     string
-	Timeout   time.Duration
-	MaxBytes  int
-	Redirects int
-	Guard     bool
-	Insecure  bool
+	Method  string
+	Headers map[string]string
+	Body    []byte
+	Proxy   string
+	Timeout time.Duration
+	// HeadTimeout 只限流式转发的响应头到达时间：直连挂住时尽快换代理，
+	// 又不误杀已经开始传的大文件（Timeout 是 curl 的总时长）。
+	HeadTimeout time.Duration
+	MaxBytes    int
+	Redirects   int
+	Guard       bool
+	Insecure    bool
 }
 
 func curlText(targetURL string, opts fetchOptions) (string, int, error) {
@@ -367,14 +386,33 @@ func (c *cappedBuffer) Bytes() []byte { return c.buf.Bytes() }
 // ---------- 流式转发（媒体代理专用，不全量进内存） ----------
 var streamSem = make(chan struct{}, 8)
 
+// streamResult 是流式转发先审后放行的结果：Committed 为真表示响应头已写出、
+// body 已（或正在）转发；为假时 Status/Headers 是上游响应，调用方还没写任何字节，
+// 可以换代理重试或改回 JSON 错误。
+type streamResult struct {
+	Status    int
+	Headers   http.Header
+	URL       string // 最后一跳地址
+	Committed bool
+}
+
 // curlStream 用 curl -i 流式转发：先读响应头，定状态/类型后 32KB 块边读边写边刷。
 // 重定向逐跳跟随（相对 Location 用 ResolveReference），每跳过 SSRF guard。
 func curlStream(w http.ResponseWriter, r *http.Request, targetURL string, opts fetchOptions) error {
+	_, err := curlStreamChecked(w, r, targetURL, opts, nil)
+	return err
+}
+
+// curlStreamChecked 同 curlStream，但 decide 非空时先审响应头：返回 false 就
+// 掐掉上游、不写任何字节，把状态交回调用方（私密源分片 403/5xx 换代理重试靠它）。
+// decide 返回 true 前可往 w 上预置响应头（如按扩展名纠正 Content-Type），
+// 内部只补没设过的转发头。
+func curlStreamChecked(w http.ResponseWriter, r *http.Request, targetURL string, opts fetchOptions, decide func(status int, hdrs http.Header) bool) (*streamResult, error) {
 	select {
 	case streamSem <- struct{}{}:
 		defer func() { <-streamSem }()
 	case <-r.Context().Done():
-		return r.Context().Err()
+		return nil, r.Context().Err()
 	}
 	if opts.Redirects <= 0 {
 		opts.Redirects = 5
@@ -383,7 +421,7 @@ func curlStream(w http.ResponseWriter, r *http.Request, targetURL string, opts f
 	for hop := 0; hop < opts.Redirects; hop++ {
 		if opts.Guard {
 			if _, err := assertPublicURL(cur); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		args := []string{"-sS", "-i"}
@@ -411,18 +449,25 @@ func curlStream(w http.ResponseWriter, r *http.Request, targetURL string, opts f
 		cmd := exec.CommandContext(ctx, "curl", args...)
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		cmd.Stderr = io.Discard
 		if err := cmd.Start(); err != nil {
-			return err
+			return nil, err
 		}
 		br := bufio.NewReaderSize(stdout, 32<<10)
+		var headTimer *time.Timer
+		if opts.HeadTimeout > 0 {
+			headTimer = time.AfterFunc(opts.HeadTimeout, func() { _ = cmd.Process.Kill() })
+		}
 		status, hdrs, herr := readHTTPHead(br)
+		if headTimer != nil {
+			headTimer.Stop()
+		}
 		if herr != nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
-			return herr
+			return nil, herr
 		}
 		if status >= 300 && status < 400 && hdrs.Get("Location") != "" {
 			base, _ := url.Parse(cur)
@@ -430,13 +475,19 @@ func curlStream(w http.ResponseWriter, r *http.Request, targetURL string, opts f
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 			if perr != nil || base == nil {
-				return fmt.Errorf("重定向 Location 无效")
+				return nil, fmt.Errorf("重定向 Location 无效")
 			}
 			cur = base.ResolveReference(next).String()
 			continue
 		}
+		result := &streamResult{Status: status, Headers: hdrs, URL: cur}
+		if decide != nil && !decide(status, hdrs) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return result, nil
+		}
 		for _, k := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
-			if v := hdrs.Get(k); v != "" {
+			if v := hdrs.Get(k); v != "" && w.Header().Get(k) == "" {
 				w.Header().Set(k, v)
 			}
 		}
@@ -444,6 +495,7 @@ func curlStream(w http.ResponseWriter, r *http.Request, targetURL string, opts f
 			w.Header().Set("Content-Type", "application/octet-stream")
 		}
 		w.WriteHeader(status)
+		result.Committed = true
 		flusher, _ := w.(http.Flusher)
 		buf := make([]byte, 32<<10)
 		for {
@@ -452,7 +504,7 @@ func curlStream(w http.ResponseWriter, r *http.Request, targetURL string, opts f
 				if _, werr := w.Write(buf[:n]); werr != nil {
 					_ = cmd.Process.Kill()
 					_ = cmd.Wait()
-					return nil // 客户端断开，正常收尾
+					return result, nil // 客户端断开，正常收尾
 				}
 				if flusher != nil {
 					flusher.Flush()
@@ -463,9 +515,9 @@ func curlStream(w http.ResponseWriter, r *http.Request, targetURL string, opts f
 			}
 		}
 		_ = cmd.Wait()
-		return nil
+		return result, nil
 	}
-	return fmt.Errorf("重定向次数过多")
+	return nil, fmt.Errorf("重定向次数过多")
 }
 
 func readHTTPHead(br *bufio.Reader) (int, http.Header, error) {

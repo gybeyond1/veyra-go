@@ -1234,5 +1234,7 @@ func hgaiProvider() *srcProvider {
 			return hgaiList(fmt.Sprintf("/api/search?q=%s&page=%d&size=20", url.QueryEscape(keyword), page), page, 20, "AI 短剧")
 		},
 		detail: hgaiDetail, episode: hgaiEpisode,
+		// 播放地址带十几秒有效的签名，根地址失效时媒体代理靠它重新要一次
+		refresh: hgaiEpisode,
 	}
 }

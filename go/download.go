@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,6 +31,7 @@ var (
 	dlCtrlMu       sync.Mutex
 	runningTasks   = map[string]bool{}
 	retryRequested = map[string]bool{}
+	dlCancel       = map[string]bool{}
 
 	sanitizeRE = regexp.MustCompile(`[\\/:*?"<>|\r\n\t]`)
 	spaceRE    = regexp.MustCompile(`\s+`)
@@ -45,6 +52,211 @@ type localImportResult struct {
 	Titles   []string
 }
 
+// ---------- 环境变量/配置助手（默认值对齐原版 downloader.js） ----------
+
+func dlConcurrency() int {
+	if cfg.loaded {
+		return int(clampInt64(int64(cfg.DownloadConcurrency), 1, 16))
+	}
+	return int(clampInt64(envInt64("DOWNLOAD_CONCURRENCY", 10), 1, 16))
+}
+
+func keepEpisodesDefault() bool {
+	if cfg.loaded {
+		return cfg.KeepEpisodes
+	}
+	return envNotZero("VEYRA_KEEP_EPISODES")
+}
+
+func transcodeHEVCEnabled() bool {
+	if cfg.loaded {
+		return cfg.TranscodeHEVC
+	}
+	return envNotZero("VEYRA_TRANSCODE_HEVC")
+}
+
+func huangguoCodec() string {
+	if cfg.loaded && cfg.HuangguoCodec != "" {
+		return cfg.HuangguoCodec
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("VEYRA_HUANGGUO_CODEC")), "main") {
+		return "main"
+	}
+	return "hevc"
+}
+
+func localScanInterval() time.Duration {
+	ms := envInt64("VEYRA_LOCAL_SCAN_MS", 60000)
+	if cfg.loaded {
+		ms = cfg.LocalScanMS
+	}
+	if ms <= 0 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func hgFetchGap() time.Duration {
+	ms := envInt64("HG_FETCH_GAP_MS", 1500)
+	if cfg.loaded {
+		ms = cfg.HGFetchGapMS
+	}
+	if ms < 0 {
+		ms = 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func hgCooldown() time.Duration {
+	ms := envInt64("HG_COOLDOWN_MS", 300000)
+	if cfg.loaded {
+		ms = cfg.HGCoolDownMS
+	}
+	if ms < 60000 {
+		ms = 60000
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// ---------- 取流串行 + 最小间隔 + 空响应冷却（原版 serialFetch / videoModelByEpisode） ----------
+// 播放接口对同一出口 IP 的并发极其敏感：并行取流几秒就把匿名配额打光，
+// 之后整段时间全回 200 + 0 字节。下载取流全局串行、间隔 HG_FETCH_GAP_MS；
+// 连续 3 次空响应进入冷却（普通/合集分开计），冷却期内直接报错不再发请求，
+// 继续重试只会把出口 IP 封更久。
+
+var (
+	hgFetchMu       sync.Mutex
+	hgLastFetchAt   time.Time
+	hgEmptyStreak   = map[string]int{}
+	hgCooldownUntil = map[string]time.Time{}
+	hgRateLimitedRE = regexp.MustCompile(`(?i)200\s*/\s*0B|空正文|empty response|取流结果为空`)
+)
+
+func hgKind(album bool) string {
+	if album {
+		return "album"
+	}
+	return "short"
+}
+
+// serialHGFetch 串行执行一次取流并执行间隔/冷却策略。
+func serialHGFetch(episodeID string, album bool) (map[string]any, error) {
+	kind := hgKind(album)
+	hgFetchMu.Lock()
+	defer hgFetchMu.Unlock()
+	if until := hgCooldownUntil[kind]; time.Now().Before(until) {
+		left := int(time.Until(until).Minutes()) + 1
+		return nil, fmt.Errorf("上游限流冷却中（约剩 %d 分钟）：继续重试只会让出口 IP 被封更久，请稍后再试", left)
+	}
+	if gap := hgFetchGap(); gap > 0 && !hgLastFetchAt.IsZero() {
+		if wait := gap - time.Since(hgLastFetchAt); wait > 0 {
+			time.Sleep(wait)
+		}
+	}
+	hgLastFetchAt = time.Now()
+	got, err := fetchFromHGFetch(episodeID, album)
+	if err == nil && asString(got["url"]) == "" {
+		err = fmt.Errorf("取流结果为空")
+	}
+	if err != nil {
+		if hgRateLimitedRE.MatchString(err.Error()) {
+			hgEmptyStreak[kind]++
+			if hgEmptyStreak[kind] >= 3 && !time.Now().Before(hgCooldownUntil[kind]) {
+				hgCooldownUntil[kind] = time.Now().Add(hgCooldown())
+				log.Printf("[stream] %s 连续 %d 次空响应（%v），进入 %d 分钟冷却", kind, hgEmptyStreak[kind], err, int(hgCooldown().Minutes()))
+			}
+		}
+		return nil, err
+	}
+	hgEmptyStreak[kind] = 0
+	return got, nil
+}
+
+// resetHGEmptyStreak 普通语义失败但合集语义成功时撤销普通计数：
+// 合集回空不代表出口被限，别把普通短剧一起拖进冷却。
+func resetHGEmptyStreak(album bool) {
+	hgFetchMu.Lock()
+	hgEmptyStreak[hgKind(album)] = 0
+	hgFetchMu.Unlock()
+}
+
+func hgInCooldown(album bool) bool {
+	hgFetchMu.Lock()
+	defer hgFetchMu.Unlock()
+	return time.Now().Before(hgCooldownUntil[hgKind(album)])
+}
+
+// ---------- 逐集转 H.265 串行队列 ----------
+// 下载是多集并发，转码同时跑会把 NAS CPU 打满还会拖慢下载：全局串行。
+var transcodeMu sync.Mutex
+
+func queueTranscodeToHevc(file, label string) {
+	transcodeMu.Lock()
+	defer transcodeMu.Unlock()
+	transcodeToHevc(file, label)
+}
+
+// ---------- 下载进度百分比 ----------
+// percent 以「已落盘集数 + 在下分集的字节进度（每集按 100MB 估算封顶）」/ 总集数计，
+// 下载中封顶 98，ready/done 才 100。并发多集时聚合计算，不互相覆盖回退。
+type dlProgress struct {
+	mu       sync.Mutex
+	id       string
+	total    int
+	received map[int]int64
+	lastPct  int
+}
+
+func newDLProgress(id string, total int) *dlProgress {
+	return &dlProgress{id: id, total: total, received: map[int]int64{}, lastPct: -1}
+}
+
+func (p *dlProgress) report(index int, received int64) {
+	if p == nil || p.total <= 0 {
+		return
+	}
+	p.mu.Lock()
+	if received >= 0 {
+		p.received[index] = received
+	} else {
+		delete(p.received, index)
+	}
+	frac := 0.0
+	for _, n := range p.received {
+		f := float64(n) / 1e8
+		if f > 1 {
+			f = 1
+		}
+		frac += f
+	}
+	p.mu.Unlock()
+	done := 0
+	withTask(p.id, func(t *downloadTask) { done = doneCount(t) })
+	pct := int((float64(done) + frac) / float64(p.total) * 100)
+	if pct > 98 {
+		pct = 98
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	p.mu.Lock()
+	if pct <= p.lastPct {
+		p.mu.Unlock()
+		return
+	}
+	p.lastPct = pct
+	p.mu.Unlock()
+	updateTask(p.id, func(t *downloadTask) {
+		if t.Status == "downloading" || t.Status == "queued" {
+			t.Progress.Percent = pct
+			t.Progress.Episode = done
+			t.Progress.Total = p.total
+		}
+	})
+}
+
+func (p *dlProgress) finishEpisode(index int) { p.report(index, -1) }
+
 func registerDownloadRoutes(r *router) {
 	r.POST("/api/download/tasks", handleCreateDownloadTask)
 	r.GET("/api/download/tasks", handleListDownloadTasks)
@@ -61,25 +273,123 @@ func registerDownloadRoutes(r *router) {
 
 // ---------- 启动 ----------
 
+// rescanTaskFiles 按任务目录分集文件重建每集状态：文件在=成功保留，缺失=失败待补下。
+// 返回失败集数。调用方须在 downloadsStore 锁内（initDownloader 的 update 里）。
+func rescanTaskFiles(t *downloadTask) int {
+	dir := taskDir(t)
+	cleanEncFiles(dir)
+	prevErr := map[int]string{}
+	for _, f := range t.FailedEpisodes {
+		prevErr[f.Index] = f.Error
+	}
+	t.FailedEpisodes = []failedEpisode{}
+	for _, ep := range t.Episodes {
+		if ep == nil {
+			continue
+		}
+		ok := false
+		if st, err := os.Stat(filepath.Join(dir, epName(ep.Index))); err == nil && st.Size() > 0 {
+			ok = true
+		}
+		ep.OK = ok
+		ep.Failed = !ok
+		if !ok {
+			msg := prevErr[ep.Index]
+			if msg == "" {
+				msg = ep.Error
+			}
+			if msg == "" {
+				msg = "分集缺失，待重试补下"
+			}
+			t.FailedEpisodes = append(t.FailedEpisodes, failedEpisode{Index: ep.Index, Error: msg})
+		}
+	}
+	return len(t.FailedEpisodes)
+}
+
+// syncReadyCount ready 任务对外集数以「每集是否真的落盘」为准（原版 syncReadyCount）：
+// 补下/断点续传/重启恢复的分集也要计入，别出现 doneCount 与 detail 数字打架。
+func syncReadyCount(t *downloadTask) {
+	if t == nil || len(t.Episodes) == 0 {
+		return
+	}
+	ok := doneCount(t)
+	total := len(t.Episodes)
+	t.Progress.Episode = ok
+	t.Progress.Total = total
+	if t.Progress.Detail != "" {
+		re := regexp.MustCompile(`已下载 \d+/\d+ 集`)
+		t.Progress.Detail = re.ReplaceAllString(t.Progress.Detail, fmt.Sprintf("已下载 %d/%d 集", ok, total))
+	}
+}
+
 func initDownloader() {
 	if downloadsStore != nil {
-		// 重启后未结束的任务无法恢复运行状态，标记失败，用户可重试失败集或重新合并。
+		// 重启重扫（原版 loadTasks）：未完成任务标记中断，并按分集文件实际存在
+		// 情况重建成功/失败清单——已下载的分集保留，重启后重试失败集只补缺失的，
+		// 不会整季重下。旧版本遗留的 failed（无 failedEpisodes）同样重建。
 		_ = downloadsStore.update(func(d *downloadsData) error {
 			if d.Tasks == nil {
 				d.Tasks = map[string]*downloadTask{}
 			}
 			for _, t := range d.Tasks {
-				if t.Status == "downloading" || t.Status == "merging" || t.Status == "queued" {
-					t.Status = "failed"
-					t.Error = "服务重启，任务中断"
-					t.Progress.Phase = "failed"
-					t.Progress.Detail = "服务重启，可重试失败集或重新合并"
+				if t == nil {
+					continue
 				}
 				if t.Episodes == nil {
 					t.Episodes = []*episodeItem{}
 				}
+				// 老版本留下的一排「第NN集.enc」中间文件一律清掉（本地导入目录是用户原文件，不动）
+				if !t.LocalImport {
+					cleanEncFiles(taskDir(t))
+				}
+				interrupted := t.Status == "downloading" || t.Status == "merging" || t.Status == "queued"
+				legacyFailed := t.Status == "failed" && t.FailedEpisodes == nil &&
+					!strings.Contains(t.Error, "合并失败")
+				if t.LocalImport && interrupted {
+					// 本地导入任务分集是用户原始文件名，rescan 按「第NN集.mp4」找会全判失败；
+					// 合并中断直接回 ready 可重新合并，文件清单由 importLocalVideos 刷新。
+					t.Status = "ready"
+					t.Error = ""
+					t.FailedEpisodes = []failedEpisode{}
+					interrupted = false
+					legacyFailed = false
+				}
+				if interrupted || legacyFailed {
+					if interrupted {
+						t.Status = "failed"
+					}
+					failedCount := rescanTaskFiles(t)
+					if interrupted {
+						if failedCount > 0 {
+							t.Error = fmt.Sprintf("服务重启，任务中断（%d 集待补下，可重试失败集）", failedCount)
+						} else {
+							t.Error = "服务重启，任务中断"
+						}
+						t.Progress.Phase = "failed"
+						t.Progress.Detail = "服务重启，可重试失败集或重新合并"
+						t.Progress.Episode = doneCount(t)
+						t.Progress.Total = len(t.Episodes)
+						if len(t.Episodes) > 0 {
+							t.Progress.Percent = doneCount(t) * 100 / len(t.Episodes)
+						}
+					}
+					t.UpdatedAt = nowMs()
+				}
 				if t.FailedEpisodes == nil {
 					t.FailedEpisodes = []failedEpisode{}
+				}
+				if t.Status == "ready" && !t.LocalImport {
+					// ready 也重扫一遍文件：分集被外部删掉/补齐时状态跟磁盘对齐
+					rescanTaskFiles(t)
+					// rescan 会把缺集写进 failedEpisodes；ready 的失败清单本就该反映缺集，
+					// 但全部都在时保持空清单。
+					syncReadyCount(t)
+				}
+				// 上传中途重启：uploading 永远不会有人收尾，退回 pending 让监视器重传
+				if t.Upload != nil && t.Upload.Status == "uploading" {
+					t.Upload.Status = "pending"
+					t.Upload.StartedAt = 0
 				}
 			}
 			return nil
@@ -87,14 +397,20 @@ func initDownloader() {
 	}
 	// 上传监视器（每 5 秒扫一次已完成且待上传的任务），实现在 storage.go。
 	startUploadMonitor()
-	// 本地合并目录定时扫描：用户把剧集文件夹丢进 <DownloadDir>/本地合并 后自动建任务。
-	go func() {
-		tick := time.NewTicker(60 * time.Second)
-		defer tick.Stop()
-		for range tick.C {
-			importLocalVideos()
-		}
-	}()
+	// 本地合并目录：启动先扫一次，之后定时重扫（VEYRA_LOCAL_SCAN_MS，默认 60 秒，0 关）。
+	// 用户把剧集文件夹丢进 <DownloadDir>/本地合并 后自动建任务，无需重启。
+	if res := importLocalVideos(); res.Imported > 0 {
+		log.Printf("[download] 本地视频导入 %d 部：%s", res.Imported, strings.Join(res.Titles, "、"))
+	}
+	if interval := localScanInterval(); interval > 0 {
+		go func() {
+			tick := time.NewTicker(interval)
+			defer tick.Stop()
+			for range tick.C {
+				importLocalVideos()
+			}
+		}()
+	}
 }
 
 // ---------- 工具 ----------
@@ -215,8 +531,17 @@ func publicTask(t *downloadTask) map[string]any {
 		}
 	}
 	percent := p.Percent
-	if t.Status == "done" {
+	if t.Status == "done" || t.Status == "ready" {
 		percent = 100
+	}
+	if percent < 0 {
+		percent = 0
+	}
+	if percent > 100 {
+		percent = 100
+	}
+	if (t.Status == "downloading" || t.Status == "queued") && percent > 98 {
+		percent = 98
 	}
 	detail := p.Detail
 	if detail == "" && t.Status == "done" {
@@ -347,22 +672,88 @@ func createDownloadTask(actor *actorInfo, body map[string]any, upload *uploadSta
 
 // ---------- 异步下载 ----------
 
-func curlDownload(target, dest string) error {
-	args := []string{
-		"-fL", "-sS", "--retry", "2", "--retry-delay", "1", "--connect-timeout", "15", "--max-time", "3600",
-		"-A", "Mozilla/5.0", "-e", "https://hongguoduanju.com/", "-o", dest, target,
+// 红果 CDN 校验 Referer：带 hongguoduanju.com 反而 403（NAS 实测），必须不带；
+// UA 与 Node 版一致（有 key 走 App UA，无 key 走浏览器 UA）。
+const hongguoVideoUA = "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+// curlDownload 下载一集到 dest。referer 只给网页源直链带（镜像站防盗链），
+// 红果 App 源 CDN 带 Referer 反而 403，必须不带（NAS 实测）。
+// progress 非 nil 时轮询 dest 文件大小回报字节进度（百分比用）。
+func curlDownload(target, dest, key, referer string, progress func(int64)) error {
+	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+		return fmt.Errorf("这一集没取到播放地址（%s）", map[bool]string{true: "地址为空，多半是取流服务没拿到 episode_id", false: "地址格式非法：" + truncateStr(target, 40)}[target == ""])
 	}
+	ua := browserUA
+	if hexKeyRE.MatchString(key) {
+		ua = hongguoVideoUA
+	}
+	args := []string{
+		"-fL", "-sS", "--globoff", "--retry", "2", "--retry-delay", "1",
+		"--connect-timeout", "15", "--max-time", "3600",
+		// 空闲 20 秒没数据就当连接废了换地址（原版 httpGet 20s idle 超时）
+		"--speed-limit", "1024", "--speed-time", "20",
+		"-A", ua, "-H", "Accept-Encoding: identity",
+	}
+	if referer != "" {
+		args = append(args, "-e", referer)
+	}
+	args = append(args, "-o", dest, target)
 	cmd := exec.Command("curl", args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		_ = os.Remove(dest)
-		if strings.TrimSpace(stderr.String()) != "" {
-			return fmt.Errorf("%s", strings.TrimSpace(stderr.String()))
-		}
+	if err := cmd.Start(); err != nil {
 		return err
 	}
-	return nil
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-done:
+			if progress != nil {
+				if st, serr := os.Stat(dest); serr == nil {
+					progress(st.Size())
+				}
+			}
+			if err != nil {
+				_ = os.Remove(dest)
+				if msg := strings.TrimSpace(stderr.String()); msg != "" {
+					return fmt.Errorf("%s", firstLine(msg))
+				}
+				return err
+			}
+			return nil
+		case <-tick.C:
+			if progress != nil {
+				if st, serr := os.Stat(dest); serr == nil {
+					progress(st.Size())
+				}
+			}
+		}
+	}
+}
+
+// downloadWithFallback 多 CDN 地址依次尝试（main 失败切 backup）。
+func downloadWithFallback(urls []string, dest, key, referer string, progress func(int64)) error {
+	var list []string
+	for _, u := range urls {
+		if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+			list = append(list, u)
+		}
+	}
+	if len(list) == 0 {
+		return fmt.Errorf("这一集没拿到播放地址（取流返回空，检查后端 HG_SIGNER 是否配置）")
+	}
+	var lastErr error
+	for _, u := range list {
+		if lastErr = curlDownload(u, dest, key, referer, progress); lastErr == nil {
+			return nil
+		}
+		log.Printf("[download] 地址下载失败 %s...: %v", truncateStr(u, 70), lastErr)
+	}
+	return lastErr
 }
 
 func decryptFile(enc, out, key string) error {
@@ -401,7 +792,12 @@ func firstLine(s string) string {
 
 func markEpisodeFailed(id string, index int, msg string) {
 	msg = truncateStr(firstLine(msg), 160)
-	updateTask(id, func(t *downloadTask) {
+	downloadsStore.mutate(func(d *downloadsData) {
+		t := d.Tasks[id]
+		if t == nil {
+			return
+		}
+		t.UpdatedAt = nowMs()
 		if e := findEp(t, index); e != nil {
 			e.OK = false
 			e.Failed = true
@@ -421,20 +817,683 @@ func markEpisodeFailed(id string, index int, msg string) {
 	})
 }
 
+// ---------- 网页源保底（原版 hongguo-app.js fetchWebUrl） ----------
+// App 取流拿不到地址时，NAS 自抓镜像站播放页 #videoInitialData 的 videoSrc，
+// 2026-11 改版后详情页不塞地址，改由 /api/videos/:id/play 单独下发。
+var mirrorOrigins = []string{
+	"https://huangguoai.io",
+	"https://0624.gitiecgad.cc",
+	"https://thu.pqhybuxo.cc",
+}
+
+var videoInitialDataRE = regexp.MustCompile(`(?s)<script[^>]*id="videoInitialData"[^>]*>(.*?)</script>`)
+
+func fetchWebURL(id string, episode int) (string, string, error) {
+	for _, origin := range mirrorOrigins {
+		path := fmt.Sprintf("/video/%s/", id)
+		if episode != 1 {
+			path = fmt.Sprintf("/video/%s/ep-%d/", id, episode)
+		}
+		fr, err := curlFetch(origin+path, fetchOptions{
+			Headers: map[string]string{"Referer": origin + "/"},
+			Proxy:   cfg.BackendProxy, Timeout: 20 * time.Second, MaxBytes: 4 << 20,
+		})
+		if err != nil || fr.Status != 200 {
+			continue
+		}
+		m := videoInitialDataRE.FindSubmatch(fr.Body)
+		if m == nil {
+			continue
+		}
+		var data map[string]any
+		if json.Unmarshal(m[1], &data) != nil {
+			continue
+		}
+		src := asString(data["videoSrc"])
+		if !strings.HasPrefix(src, "http://") && !strings.HasPrefix(src, "https://") {
+			apiURL := fmt.Sprintf("%s/api/videos/%s/play?ep=%d", origin, id, episode)
+			if api, aerr := curlFetch(apiURL, fetchOptions{
+				Headers: map[string]string{"Referer": origin + "/video/" + id + "/"},
+				Proxy:   cfg.BackendProxy, Timeout: 20 * time.Second, MaxBytes: 1 << 20,
+			}); aerr == nil && api.Status == 200 {
+				var root map[string]any
+				if json.Unmarshal(api.Body, &root) == nil {
+					src = asString(asMap(root["data"])["video_url"])
+				}
+			}
+		}
+		if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
+			return src, origin, nil
+		}
+	}
+	return "", "", fmt.Errorf("网页源播放地址获取失败")
+}
+
+// ================= 黄果（私密）源 NAS 下载（原版 downloader.js 同段移植） =================
+// 链路：每集页面 #videoInitialData.videoSrc（空了走 playback 接口）
+//   → m3u8(master) 递归展开（解包 video.225600.xyz 代理层/相对路径补全/子流）
+//   → 下载全部分片 + #EXT-X-KEY（AES-128）+ #EXT-X-MAP → 写本地 playlist
+//   → ffmpeg -c copy 封装 mp4。与播放同源取流，兼容源站防盗链与加密。
+
+var huangguoSites = mirrorOrigins
+
+type hgRequestOpts struct {
+	method     string
+	body       []byte
+	headers    map[string]string
+	noIdentity bool
+}
+
+// hgRequest 黄果抓取：走后端代理（settings.backendProxy），https 传输失败降级 http 重试，
+// 压缩体兜底解压（个别源站/代理无视 identity 仍返回 gzip/deflate）。
+func hgRequest(rawURL string, referer string, maxBytes int, opts hgRequestOpts) ([]byte, error) {
+	// curl globbing 安全：源站分片文件名可能含未编码的 ()[]{}，curl 会按 glob 解析报错
+	escaped := strings.NewReplacer("[", "%5B", "]", "%5D", "(", "%28", ")", "%29", "{", "%7B", "}", "%7D").Replace(rawURL)
+	headers := map[string]string{
+		"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+		"Accept":     "*/*",
+	}
+	if !opts.noIdentity {
+		headers["Accept-Encoding"] = "identity"
+	}
+	if referer != "" {
+		headers["Referer"] = referer
+	}
+	for k, v := range opts.headers {
+		headers[k] = v
+	}
+	method := opts.method
+	if method == "" {
+		method = "GET"
+	}
+	attempt := func(u string) ([]byte, error) {
+		fr, err := curlFetch(u, fetchOptions{
+			Method: method, Headers: headers, Body: opts.body,
+			Proxy: cfg.BackendProxy, Timeout: 30 * time.Second,
+			MaxBytes: maxBytes, Redirects: 5,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if fr.Status < 200 || fr.Status >= 300 {
+			return nil, fmt.Errorf("HTTP %d", fr.Status)
+		}
+		body := fr.Body
+		if len(body) > 2 {
+			if body[0] == 0x1f && body[1] == 0x8b {
+				if zr, zerr := gzip.NewReader(bytes.NewReader(body)); zerr == nil {
+					if plain, rerr := io.ReadAll(zr); rerr == nil {
+						body = plain
+					}
+				}
+			} else if body[0] == 0x78 && (body[1] == 0x9c || body[1] == 0x01 || body[1] == 0x5e || body[1] == 0xda) {
+				if zr, zerr := zlib.NewReader(bytes.NewReader(body)); zerr == nil {
+					if plain, rerr := io.ReadAll(zr); rerr == nil {
+						body = plain
+					}
+				}
+			}
+		}
+		return body, nil
+	}
+	body, err := attempt(escaped)
+	if err != nil && strings.HasPrefix(escaped, "https://") {
+		// https 握手/连接失败自动降级 http（部分 CDN https 端口不稳，与播放代理一致）；
+		// HTTP 状态错误不降级（attempt 对状态码返回的也是 error，按消息区分）。
+		if !strings.HasPrefix(err.Error(), "HTTP ") {
+			return attempt("http://" + escaped[len("https://"):])
+		}
+	}
+	return body, err
+}
+
+// unwrapHgProxy 解包源站自带代理层：video.225600.xyz:1314/api/huangguo-proxy?url=<真实分片>
+func unwrapHgProxy(uri string) string {
+	u, err := url.Parse(uri)
+	if err == nil && strings.Contains(u.Hostname(), "video.225600.xyz") &&
+		strings.HasSuffix(u.Path, "/api/huangguo-proxy") {
+		if inner := u.Query().Get("url"); inner != "" {
+			if iu, ierr := url.Parse(inner); ierr == nil && iu.Host != "" {
+				return iu.String()
+			}
+		}
+	}
+	return uri
+}
+
+func resolveHuangguoURI(uri, base string) string {
+	b, err := url.Parse(base)
+	if err != nil {
+		return uri
+	}
+	ref, err := url.Parse(unwrapHgProxy(uri))
+	if err != nil {
+		return uri
+	}
+	return b.ResolveReference(ref).String()
+}
+
+func isGarbledText(text string) bool {
+	if text == "" {
+		return false
+	}
+	bad, total := 0, 0
+	for _, ch := range text {
+		total++
+		if ch == '�' || (ch < 32 && ch != '\n' && ch != '\r' && ch != '\t') {
+			bad++
+		}
+	}
+	return total > 0 && float64(bad)/float64(total) > 0.02
+}
+
+type hgM3U8Plan struct {
+	segments []string
+	durs     []float64
+	keys     []string
+	mapURI   string
+	mediaSeq int
+}
+
+var (
+	hgKeyURIRE = regexp.MustCompile(`URI="([^"]+)"`)
+	hgExtinfRE = regexp.MustCompile(`#EXTINF:([\d.]+)`)
+)
+
+// expandHuangguoM3U8 展开 m3u8：master 含子流则递归取子流（逐条试，失败换下一条；
+// 全失败但 master 自身有分片则回退自身）。双策略请求：先模仿播放代理（不带
+// Accept-Encoding），拿到乱码/二进制再换 identity 重试。
+func expandHuangguoM3U8(masterURL, referer string, depth int) (*hgM3U8Plan, error) {
+	if depth > 5 {
+		return nil, fmt.Errorf("m3u8 层级过深")
+	}
+	body, err := hgRequest(masterURL, referer, 10<<20, hgRequestOpts{noIdentity: true})
+	if err != nil {
+		return nil, err
+	}
+	text := string(body)
+	if isGarbledText(text) {
+		log.Printf("[huangguo] master %s 无编码头请求返回乱码 bytes=%d，换 identity 重试", truncateStr(masterURL, 90), len(body))
+		body, err = hgRequest(masterURL, referer, 10<<20, hgRequestOpts{})
+		if err != nil {
+			return nil, err
+		}
+		text = string(body)
+	}
+	if isGarbledText(text) {
+		return nil, fmt.Errorf("m3u8 内容异常（二进制/乱码）bytes=%d", len(body))
+	}
+	if !strings.Contains(text, "#EXT") {
+		return nil, fmt.Errorf("返回内容不是 m3u8 播放列表（疑似分片二进制）bytes=%d", len(body))
+	}
+	plan := &hgM3U8Plan{}
+	var subStreams []string
+	pendingDur := 0.0
+	expectSub := false
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		switch {
+		case strings.HasPrefix(line, "#EXT-X-KEY"):
+			if m := hgKeyURIRE.FindStringSubmatch(line); m != nil {
+				plan.keys = append(plan.keys, resolveHuangguoURI(m[1], masterURL))
+			}
+		case strings.HasPrefix(line, "#EXT-X-MAP"):
+			if m := hgKeyURIRE.FindStringSubmatch(line); m != nil {
+				plan.mapURI = resolveHuangguoURI(m[1], masterURL)
+			}
+		case strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE"):
+			if i := strings.Index(line, ":"); i >= 0 {
+				if v, verr := strconv.Atoi(strings.TrimSpace(line[i+1:])); verr == nil && v >= 0 {
+					plan.mediaSeq = v
+				}
+			}
+		case strings.HasPrefix(line, "#EXTINF"):
+			if m := hgExtinfRE.FindStringSubmatch(line); m != nil {
+				pendingDur, _ = strconv.ParseFloat(m[1], 64)
+			}
+		case strings.HasPrefix(line, "#EXT-X-STREAM-INF"):
+			expectSub = true
+		case strings.HasPrefix(line, "#EXT-X-MEDIA"):
+			// 音轨/字幕声明自带 URI，不是子流，跳过
+			expectSub = false
+		case line != "" && !strings.HasPrefix(line, "#"):
+			if strings.ContainsRune(line, '�') {
+				continue
+			}
+			uri := resolveHuangguoURI(line, masterURL)
+			if !strings.HasPrefix(uri, "http://") && !strings.HasPrefix(uri, "https://") {
+				continue
+			}
+			if expectSub {
+				subStreams = append(subStreams, uri)
+				expectSub = false
+				continue
+			}
+			plan.segments = append(plan.segments, uri)
+			dur := pendingDur
+			if dur == 0 {
+				dur = 4.0
+			}
+			plan.durs = append(plan.durs, dur)
+			pendingDur = 0
+		}
+	}
+	if len(subStreams) > 0 {
+		var lastErr error
+		for _, sub := range subStreams {
+			log.Printf("[huangguo] 展开子流 %s", truncateStr(sub, 90))
+			got, serr := expandHuangguoM3U8(sub, referer, depth+1)
+			if serr == nil {
+				return got, nil
+			}
+			lastErr = serr
+			log.Printf("[huangguo] 子流展开失败 %s: %v", truncateStr(sub, 90), serr)
+		}
+		if len(plan.segments) > 0 {
+			log.Printf("[huangguo] 子流全部失败，回退 master 自身分片 %d 个", len(plan.segments))
+			return plan, nil
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("所有子流展开失败")
+	}
+	return plan, nil
+}
+
+// fetchHuangguoStreams 2026-11 改版：播放地址由 POST playback 下发（streams.main/hevc）。
+func fetchHuangguoStreams(site, seriesID string, number int) (main, hevc string, cdn map[string]any, err error) {
+	api := fmt.Sprintf("%s/api/videos/%s/episodes/%d/playback", site, seriesID, number)
+	raw, err := hgRequest(api, site+"/video/"+seriesID+"/", 1<<20, hgRequestOpts{
+		method: "POST", body: []byte("{}"),
+		headers: map[string]string{"Content-Type": "application/json", "Accept": "application/json"},
+	})
+	if err != nil {
+		return "", "", nil, err
+	}
+	var root map[string]any
+	if json.Unmarshal(raw, &root) != nil {
+		return "", "", nil, fmt.Errorf("playback 响应非 JSON")
+	}
+	data := asMap(root["data"])
+	st := asMap(data["streams"])
+	main, hevc = asString(st["main"]), asString(st["hevc"])
+	if main == "" && hevc == "" {
+		return "", "", nil, fmt.Errorf("playback 未下发 streams")
+	}
+	return main, hevc, asMap(data["cdn"]), nil
+}
+
+// resolveHuangguoSource 取一集播放地址：站点顺序 + 详情页 videoSrc 优先，空了走 playback。
+// codec=hevc 时主选 HEVC（同画质体积约 40%），源站没给 HEVC 自动落回 main。
+func resolveHuangguoSource(seriesID string, number int, codec string) (src string, cdn map[string]any, err error) {
+	var errs []string
+	for _, site := range huangguoSites {
+		pageReferer := site + "/video/" + seriesID + "/"
+		pageURL := pageReferer
+		if number != 1 {
+			pageURL = fmt.Sprintf("%s/video/%s/ep-%d/", site, seriesID, number)
+		}
+		src = ""
+		cdn = nil
+		if page, perr := hgRequest(pageURL, pageReferer, 3<<20, hgRequestOpts{}); perr == nil {
+			if m := videoInitialDataRE.FindSubmatch(page); m != nil {
+				var data map[string]any
+				if json.Unmarshal(m[1], &data) == nil {
+					src = asString(data["videoSrc"])
+					if src == "" {
+						if list := asSlice(data["videoSrcList"]); len(list) > 0 {
+							src = asString(list[0])
+						}
+					}
+				}
+			}
+		} else {
+			errs = append(errs, strings.TrimPrefix(site, "https://")+"页面:"+perr.Error())
+		}
+		if src == "" {
+			main, hevc, c, serr := fetchHuangguoStreams(site, seriesID, number)
+			if serr != nil {
+				errs = append(errs, strings.TrimPrefix(site, "https://")+":"+serr.Error())
+				log.Printf("[huangguo] 第 %d 集 页面解析失败 site=%s 原因: %v", number, strings.TrimPrefix(site, "https://"), serr)
+				continue
+			}
+			cdn = c
+			if codec == "hevc" {
+				src = hevc
+				if src == "" {
+					src = main
+					log.Printf("[huangguo] 第 %d 集 源站无 HEVC，回退 main", number)
+				}
+			} else {
+				src = main
+				if src == "" {
+					src = hevc
+				}
+			}
+		}
+		if src == "" {
+			errs = append(errs, strings.TrimPrefix(site, "https://")+":videoSrc 为空")
+			continue
+		}
+		log.Printf("[huangguo] 第 %d 集 页面解析成功 site=%s codec=%s master=%s",
+			number, strings.TrimPrefix(site, "https://"), codec, truncateStr(src, 110))
+		return resolveHuangguoURI(src, pageReferer), cdn, nil
+	}
+	return "", nil, fmt.Errorf("解析播放地址失败（%s）", strings.Join(errs, " | "))
+}
+
+func cleanupHgFiles(files ...[]string) {
+	for _, list := range files {
+		for _, f := range list {
+			if f != "" {
+				_ = os.Remove(f)
+			}
+		}
+	}
+}
+
+// huangguoDownloadEpisodeAs 下载一整集到 plainFile（明文 MP4），失败抛错并清理中间文件。
+func huangguoDownloadEpisodeAs(seriesID string, number int, dir, plainFile, codec string) error {
+	masterURL, cdn, err := resolveHuangguoSource(seriesID, number, codec)
+	if err != nil {
+		return err
+	}
+	// Referer 用主站域名（源站/CDN 防盗链校验播放页域名）
+	referer := "https://huangguoai.io/video/" + seriesID + "/"
+	if number != 1 {
+		referer += fmt.Sprintf("ep-%d/", number)
+	}
+	authHeaders := map[string]string{}
+	if cdn != nil && asString(cdn["authKey"]) != "" && asString(cdn["authValue"]) != "" {
+		authHeaders[asString(cdn["authKey"])] = asString(cdn["authValue"])
+	}
+	plan, err := expandHuangguoM3U8(masterURL, referer, 0)
+	if err != nil {
+		log.Printf("[huangguo] 第 %d 集 m3u8 展开失败 master=%s 原因: %v", number, truncateStr(masterURL, 130), err)
+		return err
+	}
+	if len(plan.segments) == 0 {
+		return fmt.Errorf("m3u8 无分片")
+	}
+	log.Printf("[huangguo] 第 %d 集 m3u8 展开成功 codec=%s 分片=%d keys=%d map=%v",
+		number, codec, len(plan.segments), len(plan.keys), plan.mapURI != "")
+
+	var keyFiles []string
+	for i, keyURL := range plan.keys {
+		k, kerr := hgRequest(keyURL, referer, 1<<20, hgRequestOpts{headers: authHeaders})
+		if kerr != nil {
+			log.Printf("[huangguo] 第 %d 集 KEY 下载失败 %s: %v", number, truncateStr(keyURL, 90), kerr)
+			cleanupHgFiles(keyFiles)
+			return kerr
+		}
+		f := filepath.Join(dir, fmt.Sprintf("key-%d-%d.key", number, i))
+		if werr := os.WriteFile(f, k, 0o644); werr != nil {
+			cleanupHgFiles(keyFiles)
+			return werr
+		}
+		keyFiles = append(keyFiles, f)
+	}
+	var mapFile string
+	if plan.mapURI != "" {
+		buf, merr := hgRequest(plan.mapURI, referer, 8<<20, hgRequestOpts{headers: authHeaders})
+		if merr != nil {
+			log.Printf("[huangguo] 第 %d 集 init 段下载失败: %v", number, merr)
+			cleanupHgFiles(keyFiles)
+			return merr
+		}
+		mapFile = filepath.Join(dir, fmt.Sprintf("init-%d.mp4", number))
+		if werr := os.WriteFile(mapFile, buf, 0o644); werr != nil {
+			cleanupHgFiles(keyFiles)
+			return werr
+		}
+	}
+
+	// 并发下载全部分片；失败换 Referer 变体（三个站点域名各试一次）
+	segFiles := make([]string, len(plan.segments))
+	segReferers := []string{referer}
+	for _, site := range []string{"https://0624.gitiecgad.cc", "https://thu.pqhybuxo.cc"} {
+		r := site + "/video/" + seriesID + "/"
+		if number != 1 {
+			r += fmt.Sprintf("ep-%d/", number)
+		}
+		segReferers = append(segReferers, r)
+	}
+	type segJob struct{ i int }
+	jobs := make(chan segJob)
+	var wg sync.WaitGroup
+	var segErr error
+	var segErrMu sync.Mutex
+	workers := 6
+	if len(plan.segments) < workers {
+		workers = len(plan.segments)
+	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				i := job.i
+				var buf []byte
+				var lastErr error
+				for _, rf := range segReferers {
+					buf, lastErr = hgRequest(plan.segments[i], rf, 60<<20, hgRequestOpts{headers: authHeaders})
+					if lastErr == nil {
+						break
+					}
+				}
+				if lastErr != nil {
+					log.Printf("[huangguo] 第 %d 集 分片 %d 下载失败(换 %d 个站点 Referer 均失败): %v url=%s",
+						number, i, len(segReferers), lastErr, truncateStr(plan.segments[i], 110))
+					segErrMu.Lock()
+					if segErr == nil {
+						segErr = lastErr
+					}
+					segErrMu.Unlock()
+					continue
+				}
+				// 扩展名必须跟源一致：m4s 分片存成 .ts 会被 ffmpeg 当 MPEG-TS 解，直接坏片
+				ext := "ts"
+				if u, uerr := url.Parse(plan.segments[i]); uerr == nil &&
+					strings.HasSuffix(strings.ToLower(u.Path), ".m4s") {
+					ext = "m4s"
+				}
+				f := filepath.Join(dir, fmt.Sprintf("seg-%d-%04d.%s", number, i, ext))
+				if werr := os.WriteFile(f, buf, 0o644); werr != nil {
+					segErrMu.Lock()
+					if segErr == nil {
+						segErr = werr
+					}
+					segErrMu.Unlock()
+					continue
+				}
+				segFiles[i] = f
+			}
+		}()
+	}
+	for i := range plan.segments {
+		jobs <- segJob{i: i}
+	}
+	close(jobs)
+	wg.Wait()
+	if segErr != nil {
+		cleanupHgFiles(segFiles, keyFiles, []string{mapFile})
+		return segErr
+	}
+	for i, f := range segFiles {
+		if f == "" {
+			cleanupHgFiles(segFiles, keyFiles, []string{mapFile})
+			return fmt.Errorf("分片下载不完整（第 %d/%d 片缺失）", i+1, len(segFiles))
+		}
+	}
+
+	// 写本地 playlist（分片/KEY/MAP 用本地相对路径），ffmpeg 原生支持 AES-128 解密与 fMP4 拼接；
+	// EXTINF 写真实分片时长，写死 4.0 会让 fMP4 时间轴与音频错位。
+	playlist := filepath.Join(dir, fmt.Sprintf("play-%d.m3u8", number))
+	var b strings.Builder
+	version := 3
+	if mapFile != "" {
+		version = 6
+	}
+	fmt.Fprintf(&b, "#EXTM3U\n#EXT-X-VERSION:%d\n#EXT-X-TARGETDURATION:12\n#EXT-X-MEDIA-SEQUENCE:%d\n",
+		version, plan.mediaSeq)
+	if len(keyFiles) > 0 {
+		fmt.Fprintf(&b, "#EXT-X-KEY:METHOD=AES-128,URI=\"%s\"\n", filepath.Base(keyFiles[0]))
+	}
+	if mapFile != "" {
+		fmt.Fprintf(&b, "#EXT-X-MAP:URI=\"%s\"\n", filepath.Base(mapFile))
+	}
+	for i, f := range segFiles {
+		dur := 4.0
+		if i < len(plan.durs) && plan.durs[i] > 0 {
+			dur = plan.durs[i]
+		}
+		fmt.Fprintf(&b, "#EXTINF:%v,\n%s\n", dur, filepath.Base(f))
+	}
+	b.WriteString("#EXT-X-ENDLIST\n")
+	if werr := os.WriteFile(playlist, []byte(b.String()), 0o644); werr != nil {
+		cleanupHgFiles(segFiles, keyFiles, []string{mapFile})
+		return werr
+	}
+	args := []string{"-allowed_extensions", "ALL", "-i", playlist, "-c", "copy"}
+	if codec == "hevc" {
+		args = append(args, "-tag:v", "hvc1")
+	}
+	args = append(args, "-f", "mp4", "-y", plainFile)
+	cmd := exec.Command("ffmpeg", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	cleanupHgFiles(segFiles, keyFiles, []string{mapFile, playlist})
+	if runErr != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = runErr.Error()
+		}
+		return fmt.Errorf("黄果封装失败: %s", truncateStr(msg, 200))
+	}
+	if st, serr := os.Stat(plainFile); serr != nil || st.Size() < 1024 {
+		return fmt.Errorf("合并产物无效")
+	}
+	return nil
+}
+
+// huangguoDownloadEpisode 默认优选取 HEVC（体积降到 3-5 成）；源站没给或封装失败回退 main。
+// 老设备设 VEYRA_HUANGGUO_CODEC=main 只走 main。
+func huangguoDownloadEpisode(seriesID string, number int, dir, plainFile string) error {
+	order := []string{"hevc", "main"}
+	if huangguoCodec() == "main" {
+		order = []string{"main"}
+	}
+	var lastErr error
+	for i, codec := range order {
+		if lastErr = huangguoDownloadEpisodeAs(seriesID, number, dir, plainFile, codec); lastErr == nil {
+			return nil
+		}
+		_ = os.Remove(plainFile)
+		if i+1 < len(order) {
+			log.Printf("[huangguo] 第 %d 集 %s 流失败，回退 %s: %v", number, codec, order[i+1], lastErr)
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("黄果下载失败")
+	}
+	return lastErr
+}
+
+// updateTaskLazy 只改内存 + 防抖落盘：下载进度/详情这类高频更新用，
+// 状态跃迁（ready/done/failed）仍走 updateTask 同步落盘。
+func updateTaskLazy(id string, fn func(*downloadTask)) {
+	downloadsStore.mutate(func(d *downloadsData) {
+		if t := d.Tasks[id]; t != nil {
+			fn(t)
+			t.UpdatedAt = nowMs()
+		}
+	})
+}
+
+func taskActive(id string) bool {
+	active := false
+	withTask(id, func(t *downloadTask) {
+		active = t.Status == "downloading" || t.Status == "queued"
+	})
+	if !active {
+		return false
+	}
+	dlCtrlMu.Lock()
+	cancelled := dlCancel[id]
+	dlCtrlMu.Unlock()
+	return !cancelled
+}
+
+// resolveEpisodeMap 一次性拿全集 episode_id 表（原版 runTask 解析链）：
+// A. 取流服务 /episodes；B. 详情接口分集（内置签名，无 signer 也能出）；
+// C. album_detail（UGC 合集）；D. 按剧名反查 series_id 后再走 A/B/C。
+// 返回 index->episodeId 与实际命中的 seriesId（反查命中时与传入不同）。
+func resolveEpisodeMap(seriesID, title string, maxIndex int) (map[int]string, string) {
+	try := func(sid string) map[int]string {
+		if sid == "" {
+			return nil
+		}
+		if eps := episodesFromHGFetch(sid); len(eps) > 0 {
+			m := map[int]string{}
+			for _, e := range eps {
+				if e.Index > 0 && e.ID != "" {
+					m[e.Index] = e.ID
+				}
+			}
+			if len(m) > 0 {
+				return m
+			}
+		}
+		if eps, _, err := episodeVids(sid); err == nil && len(eps) > 0 {
+			m := map[int]string{}
+			for _, e := range eps {
+				m[e.Index] = e.ID
+			}
+			return m
+		}
+		if alb, err := albumInfo(sid); err == nil && len(alb.Vids) > 0 {
+			m := map[int]string{}
+			for i, vid := range alb.Vids {
+				m[i+1] = vid
+			}
+			return m
+		}
+		return nil
+	}
+	if m := try(seriesID); m != nil {
+		return m, seriesID
+	}
+	if title != "" {
+		if alt := resolveSeriesByTitle(title, maxIndex); alt != "" && alt != seriesID {
+			if m := try(alt); m != nil {
+				log.Printf("[download] %s 标题反查 series_id=%s（原 %s）", title, alt, seriesID)
+				return m, alt
+			}
+		}
+	}
+	return nil, seriesID
+}
+
 func runDownload(id string) {
 	dlCtrlMu.Lock()
 	if runningTasks[id] {
+		// 上一轮还在收尾：登记重试，旧轮 defer 退出时自动重排，别把任务卡在 queued
+		retryRequested[id] = true
 		dlCtrlMu.Unlock()
 		return
 	}
 	runningTasks[id] = true
 	delete(retryRequested, id)
+	delete(dlCancel, id)
 	dlCtrlMu.Unlock()
 	defer func() {
 		dlCtrlMu.Lock()
 		delete(runningTasks, id)
 		retry := retryRequested[id]
 		delete(retryRequested, id)
+		delete(dlCancel, id)
 		dlCtrlMu.Unlock()
 		if retry {
 			go runDownload(id)
@@ -449,7 +1508,7 @@ func runDownload(id string) {
 	})
 
 	var title, seriesID, source, dir string
-	var total int
+	var total, maxIndex int
 	eps := make([]episodeItem, 0)
 	withTask(id, func(t *downloadTask) {
 		title = t.Title
@@ -460,6 +1519,9 @@ func runDownload(id string) {
 		for _, e := range t.Episodes {
 			if e != nil {
 				eps = append(eps, *e)
+				if e.Index > maxIndex {
+					maxIndex = e.Index
+				}
 			}
 		}
 	})
@@ -471,151 +1533,430 @@ func runDownload(id string) {
 		return
 	}
 	_ = os.MkdirAll(dir, 0o755)
+	progress := newDLProgress(id, total)
+	webID := seriesID // 网页源保底用手机推来的原始 ID（反查改 seriesId 不影响它）
 
-	// 并发下载（4 路）：集与集文件互不相干，进度更新走 store 锁。
-	sem := make(chan struct{}, 4)
-	var wg sync.WaitGroup
-	processEpisode := func(i int) {
-		defer wg.Done()
-		defer func() { <-sem }()
-		idx := eps[i].Index
-		if eps[i].OK {
-			return
-		}
-		// 任务可能已被删除/取消。
-		active := false
-		withTask(id, func(t *downloadTask) { active = t.Status == "downloading" || t.Status == "queued" })
-		if !active {
-			return
-		}
-
-		u := eps[i].URL
-		key := eps[i].Key
-		alts := append([]string(nil), eps[i].AltURLs...)
-
-		// 红果源且未带播放地址：用 seriesId + 集号解析 episode_id，再取流。
-		if u == "" && (source == "hongguo" || source == "huangguo") {
-			epID := resolveEpisodeID("", seriesID, strconv.Itoa(idx), title)
-			if epID == "" {
-				log.Printf("[download] 第%d集定位不到 episode_id series=%s title=%s", idx, seriesID, title)
-			} else {
-				// 普通短剧 album=false，合集才 album=true；顺序与 Node downloader 一致，
-				// 只试 album=true 时普通剧取流回空、整集无地址（实测只建文件夹不下载）。
-				for _, album := range []bool{false, true} {
-					got, err := fetchFromHGFetch(epID, album)
-					if err != nil {
-						log.Printf("[download] 第%d集取流失败 album=%v: %v", idx, album, err)
-						continue
-					}
-					if asString(got["url"]) == "" {
-						log.Printf("[download] 第%d集取流回空 album=%v", idx, album)
-						continue
-					}
-					u = asString(got["url"])
-					key = asString(got["key"])
-					for _, a := range asSlice(got["altUrls"]) {
-						alts = append(alts, asString(a))
-					}
-					break
-				}
-			}
-		}
-		if u == "" {
-			markEpisodeFailed(id, idx, "无可用播放地址")
-			return
-		}
-		updateTask(id, func(t *downloadTask) {
-			if e := findEp(t, idx); e != nil {
-				e.URL = u
-				e.Key = key
-				e.AltURLs = alts
-			}
-			t.Progress.Detail = fmt.Sprintf("下载第 %d 集", idx)
-		})
-
-		useEnc := hexKeyRE.MatchString(key)
-		finalPath := filepath.Join(dir, epName(idx))
-		encPath := filepath.Join(dir, epEncName(idx))
-		targetPath := finalPath
-		if useEnc {
-			targetPath = encPath
-		}
-		var dlErr error
-		candidates := append([]string{u}, alts...)
-		for _, cand := range candidates {
-			if cand == "" {
-				continue
-			}
-			if dlErr = curlDownload(cand, targetPath); dlErr == nil {
+	// 红果取流解析链（黄果有自己的链路，不走这里）
+	epIDs := map[int]string{}
+	appVids := false
+	if source == "hongguo" {
+		// 只要有未完成集就先解析 episode_id 表：客户端直链下载失败后地址会被清掉，
+		// 下一轮要靠 episode_id 重新取流换新地址，没有表就只能降级网页源。
+		needFetch := false
+		for _, e := range eps {
+			if !e.OK {
+				needFetch = true
 				break
 			}
 		}
-		if dlErr != nil {
-			markEpisodeFailed(id, idx, dlErr.Error())
-			return
-		}
-		if useEnc {
-			if err := decryptFile(encPath, finalPath, key); err != nil {
-				_ = os.Remove(encPath)
-				markEpisodeFailed(id, idx, err.Error())
-				return
+		if needFetch {
+			var resolved string
+			epIDs, resolved = resolveEpisodeMap(seriesID, title, maxIndex)
+			seriesID = resolved
+			appVids = len(epIDs) > 0
+			if appVids {
+				mapped := 0
+				for _, e := range eps {
+					if epIDs[e.Index] != "" {
+						mapped++
+					}
+				}
+				log.Printf("[download] %s 取流注入 %d/%d 个 episode_id", title, mapped, total)
+				// 新设备先预热一集（退避重试），拿不到也别急，后面每集还会各自重试
+				for i := range eps {
+					if eps[i].OK || eps[i].URL != "" || epIDs[eps[i].Index] == "" {
+						continue
+					}
+					epID := epIDs[eps[i].Index]
+					for wi, wait := range []time.Duration{0, 8, 16, 32, 48} {
+						if wait > 0 {
+							time.Sleep(wait * time.Second)
+						}
+						if !taskActive(id) {
+							break
+						}
+						got, err := serialHGFetch(epID, isAlbumVid(epID))
+						if err == nil {
+							eps[i].URL = asString(got["url"])
+							eps[i].Key = asString(got["key"])
+							for _, a := range asSlice(got["altUrls"]) {
+								eps[i].AltURLs = append(eps[i].AltURLs, asString(a))
+							}
+							log.Printf("[download] %s 取流预热成功", title)
+							break
+						}
+						log.Printf("[download] 取流预热第 %d/5 次：%v", wi+1, err)
+						if hgInCooldown(isAlbumVid(epID)) {
+							break // 已进冷却，再等也只是耗时间，直接走每集流程/网页兜底
+						}
+					}
+					break
+				}
+			} else {
+				log.Printf("[download] %s App 源不可用，将走网页源保底", title)
 			}
-			_ = os.Remove(encPath)
 		}
-		st, err := os.Stat(finalPath)
-		if err != nil || st.Size() <= 0 {
-			markEpisodeFailed(id, idx, "下载文件为空")
-			return
-		}
-		updateTask(id, func(t *downloadTask) {
-			if e := findEp(t, idx); e != nil {
-				e.OK = true
-				e.Failed = false
-				e.Error = ""
+	}
+	appSource := map[int]bool{}
+	var appSourceMu sync.Mutex
+
+	// 单集一次尝试：取流（App→网页兜底）→ 下载 → 解密 → 逐集转 H.265。
+	// 失败清掉地址，下一次尝试重新取流换新 URL（签名地址会过期/被风控）。
+	attemptEpisode := func(ep *episodeItem) error {
+		idx := ep.Index
+		plainFile := filepath.Join(dir, epName(idx))
+		encFile := filepath.Join(dir, epEncName(idx))
+		referer := ""
+
+		if source == "huangguo" && seriesID != "" {
+			// 黄果每集解析 playback(m3u8) → 分片 → ffmpeg 封装，一次完成；
+			// 不能先走红果 App/网页取流，那条路对黄果取不到地址。
+			updateTaskLazy(id, func(t *downloadTask) {
+				t.Progress.Detail = fmt.Sprintf("第 %d 集处理中", idx)
+			})
+			if err := huangguoDownloadEpisode(seriesID, idx, dir, plainFile); err != nil {
+				return err
 			}
-			kept := t.FailedEpisodes[:0]
-			for _, f := range t.FailedEpisodes {
-				if f.Index != idx {
-					kept = append(kept, f)
+		} else {
+			if ep.URL == "" && source == "hongguo" {
+				if epID := epIDs[idx]; epID != "" {
+					for _, wait := range []time.Duration{0, 6 * time.Second} {
+						if wait > 0 {
+							time.Sleep(wait)
+						}
+						if !taskActive(id) {
+							return fmt.Errorf("任务已取消")
+						}
+						album := isAlbumVid(epID)
+						got, err := serialHGFetch(epID, album)
+						if err != nil && !album {
+							// 普通语义拿不到多半是 UGC 合集：换合集语义再试一次
+							if got2, err2 := serialHGFetch(epID, true); err2 == nil {
+								got, err = got2, nil
+								markAlbumVids([]string{epID})
+								resetHGEmptyStreak(false)
+							}
+						}
+						if err == nil {
+							ep.URL = asString(got["url"])
+							ep.Key = asString(got["key"])
+							ep.AltURLs = nil
+							for _, a := range asSlice(got["altUrls"]) {
+								ep.AltURLs = append(ep.AltURLs, asString(a))
+							}
+							appSourceMu.Lock()
+							appSource[idx] = true
+							appSourceMu.Unlock()
+							updateTaskLazy(id, func(t *downloadTask) {
+								t.Progress.Detail = fmt.Sprintf("第 %d 集取流 %s", idx, asString(got["quality"]))
+							})
+							break
+						}
+						log.Printf("[download] 第 %d 集取流为空，稍后重试: %v", idx, err)
+					}
+					if ep.URL == "" {
+						log.Printf("[download] 第 %d 集取流仍未拿到地址，降级网页源", idx)
+					}
+				}
+				if ep.URL == "" && webID != "" {
+					webURL, webReferer, err := fetchWebURL(webID, idx)
+					if err != nil {
+						return fmt.Errorf("第 %d 集网页源解析失败: %v", idx, err)
+					}
+					ep.URL = webURL
+					ep.Key = ""
+					ep.AltURLs = nil
+					referer = webReferer
+					log.Printf("[download] 第 %d 集网页源保底获取成功", idx)
 				}
 			}
-			t.FailedEpisodes = kept
-			done := doneCount(t)
-			t.Progress.Episode = done
-			t.Progress.Percent = done * 100 / total
-			t.Progress.Detail = fmt.Sprintf("已下载 %d/%d 集", done, total)
-		})
-	}
-	for i := range eps {
-		if eps[i].OK {
-			continue
+			if ep.URL == "" {
+				return fmt.Errorf("无可用播放地址")
+			}
+			updateTaskLazy(id, func(t *downloadTask) {
+				if e := findEp(t, idx); e != nil {
+					e.URL = ep.URL
+					e.Key = ep.Key
+					e.AltURLs = ep.AltURLs
+				}
+				t.Progress.Detail = fmt.Sprintf("下载第 %d 集", idx)
+			})
+			candidates := append([]string{ep.URL}, ep.AltURLs...)
+			if err := downloadWithFallback(candidates, encFile, ep.Key, referer,
+				func(n int64) { progress.report(idx, n) }); err != nil {
+				return err
+			}
+			if hexKeyRE.MatchString(ep.Key) {
+				updateTaskLazy(id, func(t *downloadTask) {
+					t.Progress.Detail = fmt.Sprintf("解密第 %d 集", idx)
+				})
+				if err := decryptFile(encFile, plainFile, ep.Key); err != nil {
+					_ = os.Remove(encFile)
+					return err
+				}
+				_ = os.Remove(encFile)
+			} else {
+				if err := os.Rename(encFile, plainFile); err != nil {
+					return err
+				}
+			}
 		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go processEpisode(i)
+
+		// 下载后逐集转 H.265（VEYRA_TRANSCODE_HEVC=0 关）：源站已是 HEVC 跳过，
+		// 转完没变小/失败保留原文件。串行队列，不与下载抢 CPU。
+		// _ok 在转码完成后才置位：文件先写 .h265.mp4 再替换，提前置位会让
+		// 手机拉到还没转完的旧文件。
+		if transcodeHEVCEnabled() {
+			updateTaskLazy(id, func(t *downloadTask) {
+				t.Progress.Detail = fmt.Sprintf("第 %d 集转码 H.265…", idx)
+			})
+			queueTranscodeToHevc(plainFile, fmt.Sprintf("第 %d 集", idx))
+		}
+		if st, err := os.Stat(plainFile); err != nil || st.Size() <= 0 {
+			return fmt.Errorf("下载文件为空")
+		}
+		return nil
 	}
-	wg.Wait()
+
+	// 下载阶段（多轮自动重试）：每轮只下未成功的，失败集下一轮重新取流；
+	// 红果 App 源首轮并发压到 3、重试轮 2（CDN 对同 IP 并发极敏感），
+	// 纯网页/黄果源用 DOWNLOAD_CONCURRENCY（默认 10）。
+	const autoRetryRounds = 2
+	stallRounds := 0
+	for round := 0; round <= autoRetryRounds; round++ {
+		if !taskActive(id) {
+			break
+		}
+		okBefore := 0
+		var queue []int
+		for i := range eps {
+			if eps[i].OK {
+				okBefore++
+			} else {
+				queue = append(queue, i)
+			}
+		}
+		if len(queue) == 0 {
+			break
+		}
+		limit := dlConcurrency()
+		if appVids {
+			limit = 3
+			if round > 0 {
+				limit = 2
+			}
+			if dlConcurrency() < limit {
+				limit = dlConcurrency()
+			}
+			if limit < 2 {
+				limit = 2
+			}
+		}
+		if limit > len(queue) {
+			limit = len(queue)
+		}
+		detail := fmt.Sprintf("下载中（并发 %d 集，共 %d 集待下）", limit, len(queue))
+		if round > 0 {
+			detail = fmt.Sprintf("自动重试第 %d 轮（剩余 %d 集，并发 %d）", round, len(queue), limit)
+		}
+		updateTaskLazy(id, func(t *downloadTask) { t.Progress.Detail = detail })
+
+		var nextIdx int64 = -1
+		var wg sync.WaitGroup
+		for w := 0; w < limit; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					n := int(atomic.AddInt64(&nextIdx, 1))
+					if n >= len(queue) || !taskActive(id) {
+						return
+					}
+					ep := &eps[queue[n]]
+					idx := ep.Index
+					// 单集最多耗 6 分钟：地址全废时别让一集把整个任务拖成永远下不完
+					deadline := time.Now().Add(6 * time.Minute)
+					for attempt := 0; ; attempt++ {
+						err := attemptEpisode(ep)
+						if err == nil {
+							ep.OK = true
+							ep.Failed = false
+							ep.Error = ""
+							updateTaskLazy(id, func(t *downloadTask) {
+								if e := findEp(t, idx); e != nil {
+									e.OK = true
+									e.Failed = false
+									e.Error = ""
+								}
+								kept := t.FailedEpisodes[:0]
+								for _, f := range t.FailedEpisodes {
+									if f.Index != idx {
+										kept = append(kept, f)
+									}
+								}
+								t.FailedEpisodes = kept
+								done := doneCount(t)
+								t.Progress.Episode = done
+								t.Progress.Total = total
+								pct := done * 100 / total
+								if pct > 98 {
+									pct = 98
+								}
+								if pct > t.Progress.Percent {
+									t.Progress.Percent = pct
+								}
+								t.Progress.Detail = fmt.Sprintf("已下载 %d/%d 集", done, total)
+							})
+							progress.finishEpisode(idx)
+							break
+						}
+						_ = os.Remove(filepath.Join(dir, epEncName(idx)))
+						_ = os.Remove(filepath.Join(dir, epName(idx)))
+						progress.finishEpisode(idx)
+						if !taskActive(id) {
+							break
+						}
+						// 地址可能被 CDN 判过期/取流为空：清掉，下次重新取流换新地址
+						ep.URL = ""
+						ep.Key = ""
+						ep.AltURLs = nil
+						if attempt >= 2 || time.Now().After(deadline) {
+							ep.Failed = true
+							ep.Error = truncateStr(firstLine(err.Error()), 160)
+							log.Printf("[download] %s 第 %d 集失败(已重试 2 次): %v", title, idx, err)
+							markEpisodeFailed(id, idx, err.Error())
+							updateTaskLazy(id, func(t *downloadTask) {
+								t.Progress.Detail = fmt.Sprintf("第 %d 集失败：%s（稍后自动补下）",
+									idx, truncateStr(firstLine(err.Error()), 40))
+							})
+							break
+						}
+						// 退避 1s / 2s：连着打会被 CDN 直接掐连接
+						time.Sleep(time.Duration(1<<attempt) * time.Second)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+
+		okNow := 0
+		for i := range eps {
+			if eps[i].OK {
+				okNow++
+			}
+		}
+		if total-okNow == 0 || round >= autoRetryRounds {
+			break
+		}
+		if okNow == okBefore {
+			stallRounds++
+			if stallRounds >= 2 {
+				log.Printf("[download] %s 连续 %d 轮没有任何进展，停止自动重试（剩余失败集可手动重试）", title, stallRounds)
+				break
+			}
+			time.Sleep(3 * time.Second) // 一点进展都没有：先晾源站几秒
+		} else {
+			stallRounds = 0
+		}
+	}
 
 	cleanEncFiles(dir)
-	okCount := 0
-	withTask(id, func(t *downloadTask) { okCount = doneCount(t) })
-	status := "ready"
-	if okCount == 0 {
-		status = "failed"
+
+	// 用户在下载途中点了「重试失败集」：这一轮先停，defer 里重新排队只补没下的集
+	dlCtrlMu.Lock()
+	retry := retryRequested[id]
+	dlCtrlMu.Unlock()
+	if retry {
+		updateTask(id, func(t *downloadTask) {
+			t.Status = "queued"
+			t.Error = ""
+			t.Progress.Phase = "queued"
+			t.Progress.Detail = "排队重试失败集"
+		})
+		return
 	}
-	detail := fmt.Sprintf("已下载 %d/%d 集", okCount, total)
-	if okCount < total {
-		detail += fmt.Sprintf("，失败 %d 集，可重试失败集或先合并", total-okCount)
-	} else {
-		detail += "，待合并"
+	// 任务已被删除：记录不存在，下面 updateTask 自然 no-op
+	exists := false
+	withTask(id, func(t *downloadTask) { exists = true })
+	if !exists {
+		return
+	}
+
+	// 以分集成功标记重建失败清单（并发被打断时 catch 记录会漏）
+	okCount := 0
+	for i := range eps {
+		if eps[i].OK {
+			okCount++
+		}
+	}
+	failedCount := total - okCount
+	appCount := len(appSource)
+	sourceNote := "（网页源）"
+	if source == "huangguo" {
+		sourceNote = "（黄果源）"
+	} else if appVids {
+		sourceNote = fmt.Sprintf("（红果 App 源 %d/%d 集）", appCount, total)
+	}
+	signerHint := ""
+	if source == "hongguo" && !appVids {
+		signerHint = "；没有拿到分集列表，请确认 docker-compose.yml 里配了 HG_SIGNER 并启动了 hongguo-signer"
 	}
 	updateTask(id, func(t *downloadTask) {
-		t.Status = status
-		t.Progress.Phase = "ready"
-		t.Progress.Percent = okCount * 100 / total
-		t.Progress.Detail = detail
-		if status == "failed" {
-			t.Error = "全部集下载失败"
+		// 把本轮每集状态写回（OK/Failed/Error/地址），失败清单按真实集号重建
+		prevErr := map[int]string{}
+		for _, f := range t.FailedEpisodes {
+			prevErr[f.Index] = f.Error
+		}
+		t.FailedEpisodes = []failedEpisode{}
+		for i := range eps {
+			if e := findEp(t, eps[i].Index); e != nil {
+				e.OK = eps[i].OK
+				e.Failed = eps[i].Failed
+				e.Error = eps[i].Error
+				if eps[i].URL != "" {
+					e.URL = eps[i].URL
+					e.Key = eps[i].Key
+					e.AltURLs = eps[i].AltURLs
+				}
+			}
+			if !eps[i].OK {
+				msg := eps[i].Error
+				if msg == "" {
+					msg = prevErr[eps[i].Index]
+				}
+				if msg == "" {
+					msg = "未下载完成"
+				}
+				t.FailedEpisodes = append(t.FailedEpisodes, failedEpisode{Index: eps[i].Index, Error: msg})
+			}
+		}
+		// 手动合并：下载完成后保留分集，等用户点「合并」（原版 status=ready）
+		t.Status = "ready"
+		if failedCount > 0 {
+			var nums []string
+			for i, f := range t.FailedEpisodes {
+				if i >= 10 {
+					break
+				}
+				nums = append(nums, fmt.Sprintf("第%d集", f.Index))
+			}
+			more := ""
+			if failedCount > 10 {
+				more = " 等"
+			}
+			why := "未知原因"
+			if len(t.FailedEpisodes) > 0 {
+				why = truncateStr(firstLine(t.FailedEpisodes[0].Error), 80)
+			}
+			t.Error = fmt.Sprintf("%d 集失败：%s%s（%s）。点「重试失败集」只补这几集，已下好的不动",
+				failedCount, strings.Join(nums, "、"), more, why)
+			t.Progress = taskProgress{Phase: "ready", Episode: okCount, Total: total, Percent: 100,
+				Detail: fmt.Sprintf("已下载 %d/%d 集，失败 %d 集%s，可重试失败集或先合并成功部分%s",
+					okCount, total, failedCount, sourceNote, signerHint)}
+		} else {
+			t.Error = ""
+			t.Progress = taskProgress{Phase: "ready", Episode: okCount, Total: total, Percent: 100,
+				Detail: fmt.Sprintf("已下载 %d/%d 集%s，待合并", okCount, total, sourceNote)}
 		}
 	})
 }
@@ -631,78 +1972,237 @@ func failMerge(id, msg string) {
 	})
 }
 
+// collectEpisodeFiles 扫描目录里已下载的全部分集，按真实集号升序。
+// 为什么扫目录而不是用 task.episodes：用户是分批下的（今天 1/3/5/7，明天 2/4/6/8），
+// 第二次点合并必须把上一批的集一起合进去，只认本次任务的 episodes 会丢集。
+func collectEpisodeFiles(dir string, localImport bool, title string) (indices []int, files []string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil
+	}
+	type found struct {
+		index int
+		file  string
+		size  int64
+	}
+	byIndex := map[int]found{}
+	epRE := regexp.MustCompile(`^第(\d+)集\.mp4$`)
+	for _, e := range entries {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		lower := strings.ToLower(e.Name())
+		isVideo := false
+		for _, ext := range videoExts {
+			if strings.HasSuffix(lower, ext) {
+				isVideo = true
+				break
+			}
+		}
+		if !isVideo {
+			continue
+		}
+		index := 0
+		if localImport {
+			// 本地导入按真实文件名解析集号，跳过合并产物本身
+			if strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())) == title {
+				continue
+			}
+			index = parseLocalEpisodeIndex(e.Name())
+		} else {
+			m := epRE.FindStringSubmatch(e.Name())
+			if m == nil {
+				continue
+			}
+			index, _ = strconv.Atoi(m[1])
+		}
+		if index <= 0 {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		st, serr := os.Stat(full)
+		if serr != nil || st.Size() <= 0 {
+			continue
+		}
+		if old, ok := byIndex[index]; !ok || st.Size() > old.size {
+			byIndex[index] = found{index: index, file: full, size: st.Size()}
+		}
+	}
+	var list []found
+	for _, f := range byIndex {
+		list = append(list, f)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].index < list[j].index })
+	for _, f := range list {
+		indices = append(indices, f.index)
+		files = append(files, f.file)
+	}
+	return indices, files
+}
+
 func mergeAsync(id string, keep bool) {
-	dlCtrlMu.Lock()
-	runningTasks[id] = true
-	dlCtrlMu.Unlock()
+	// 同任务上一轮（下载收尾/合并）还在跑时等它退出再合，别直接返回把状态卡在 merging；
+	// 等完发现已经合并完成（并发点了两次）就不再重复合。
+	for {
+		dlCtrlMu.Lock()
+		running := runningTasks[id]
+		if !running {
+			runningTasks[id] = true
+		}
+		dlCtrlMu.Unlock()
+		if !running {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	alreadyDone := false
+	withTask(id, func(t *downloadTask) {
+		alreadyDone = t.Status == "done" && t.Output != ""
+		if alreadyDone {
+			if _, err := os.Stat(t.Output); err != nil {
+				alreadyDone = false
+			}
+		}
+	})
+	if alreadyDone {
+		dlCtrlMu.Lock()
+		delete(runningTasks, id)
+		dlCtrlMu.Unlock()
+		return
+	}
 	defer func() {
 		dlCtrlMu.Lock()
 		delete(runningTasks, id)
 		dlCtrlMu.Unlock()
 	}()
 
-	var dir, out string
-	indices := make([]int, 0)
+	var dir, out, title string
+	taskTotal := 0
 	localImport := false
 	withTask(id, func(t *downloadTask) {
 		dir = taskDir(t)
-		out = filepath.Join(dir, t.Title+".mp4")
+		title = t.Title
+		out = filepath.Join(dir, sanitizeName(t.Title)+".mp4")
 		localImport = t.LocalImport
-		for _, e := range t.Episodes {
-			if e != nil && e.Index > 0 {
-				indices = append(indices, e.Index)
-			}
-		}
+		taskTotal = len(t.Episodes)
 	})
-	files := make([]string, 0, len(indices))
-	for _, idx := range indices {
-		p := filepath.Join(dir, epName(idx))
-		if _, err := os.Stat(p); err != nil && localImport {
-			p = findLocalEpFile(dir, idx)
-		}
-		if p != "" {
-			if _, err := os.Stat(p); err == nil {
-				files = append(files, p)
-			}
-		}
-	}
+	// 以目录里实际存在的分集为准（含以前批次下载的），缺集不阻断，只提示。
+	indices, files := collectEpisodeFiles(dir, localImport, title)
 	if len(files) == 0 {
 		failMerge(id, "没有可合并的分集文件")
 		return
 	}
-	listPath := filepath.Join(dir, ".merge-list.txt")
-	var b strings.Builder
-	b.WriteString("ffconcat version 1.0\n")
-	for _, f := range files {
-		ff := strings.ReplaceAll(filepath.ToSlash(f), "'", `'\''`)
-		b.WriteString("file '" + ff + "'\n")
+	maxIdx := indices[len(indices)-1]
+	have := map[int]bool{}
+	for _, i := range indices {
+		have[i] = true
 	}
-	if err := os.WriteFile(listPath, []byte(b.String()), 0o644); err != nil {
+	var missing []int
+	for i := 1; i <= maxIdx; i++ {
+		if !have[i] {
+			missing = append(missing, i)
+		}
+	}
+	missingText := ""
+	if len(missing) > 0 {
+		var shown []string
+		for i, m := range missing {
+			if i >= 6 {
+				break
+			}
+			shown = append(shown, strconv.Itoa(m))
+		}
+		missingText = "，缺第 " + strings.Join(shown, "、") + " 集"
+		if len(missing) > 6 {
+			missingText = fmt.Sprintf("，缺第 %s 等 %d 集", strings.Join(shown, "、"), len(missing))
+		}
+		log.Printf("[merge] %s 缺集不合并：%v（共 %d 集）", title, missing, len(files))
+	}
+	// 重新合并同一部剧：先删旧成片，避免 ffmpeg 在已有文件上残留旧 moov
+	_ = os.Remove(out)
+	updateTask(id, func(t *downloadTask) {
+		t.Status = "merging"
+		t.Error = ""
+		t.Progress.Phase = "merging"
+		t.Progress.Percent = 0
+		t.Progress.Episode = len(files)
+		t.Progress.Total = taskTotal
+		if len(files) > taskTotal {
+			t.Progress.Total = len(files)
+		}
+		t.Progress.Detail = fmt.Sprintf("开始合并（目录内 %d 集，第 1~%d 集%s）", len(files), maxIdx, missingText)
+	})
+	// 合并对照原版 Node mergeEpisodes：逐集 probe、多数派计划、AAC profile
+	// 混拼治理、整轨重编码、产物校验（见 merge.go）。旧版裸 concat -c copy
+	// 在 LC/HE-AAC 混拼时声音乱码，已弃用。
+	if err := mergeEpisodesGo(dir, files, out, func(pct int, detail string) {
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 98 {
+			pct = 98
+		}
+		updateTaskLazy(id, func(t *downloadTask) {
+			t.Progress.Phase = "merging"
+			if pct > t.Progress.Percent {
+				t.Progress.Percent = pct
+			}
+			t.Progress.Detail = detail
+		})
+	}); err != nil {
 		failMerge(id, err.Error())
 		return
 	}
-	defer os.Remove(listPath)
-
-	// 先 -c copy 无损拼接；编码/分辨率不一致失败时逐集转码归一化再拼（Node 版同款兜底）。
-	if err := ffmpegConcatCopy(listPath, out); err != nil {
-		if ferr := mergeWithNormalize(dir, files, out); ferr != nil {
-			failMerge(id, ferr.Error())
-			return
+	// 清理分集与中间文件：保留还是删除分集由点合并时的选择决定（默认
+	// VEYRA_KEEP_EPISODES，默认保留——分批下载靠它凑整季）。
+	// 本地导入任务目录里全是用户原始片源，一个都不能删，只清中间目录。
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if name == filepath.Base(out) {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			if localImport {
+				if name == ".merge-work" || strings.HasSuffix(name, ".ffconcat") {
+					_ = os.RemoveAll(full)
+				}
+				continue
+			}
+			episodeFile := strings.HasSuffix(name, ".mp4") || strings.HasSuffix(name, ".enc")
+			if episodeFile && keep {
+				continue
+			}
+			if episodeFile || name == ".merge-work" || strings.HasSuffix(name, ".ffconcat") {
+				_ = os.RemoveAll(full)
+			}
 		}
 	}
-	// 本地导入任务的原文件是用户的，无论 keep 与否都不删。
-	if !keep && !localImport {
-		for _, f := range files {
-			_ = os.Remove(f)
+	// 对照原版 mergeTask：合并产物统一转 H.265 省空间（VEYRA_MERGE_H265=0 关），
+	// 已是 HEVC 或转完没变小自动保留原文件，失败不影响已合并成片。
+	h265Note := ""
+	if mergeH265 {
+		updateTaskLazy(id, func(t *downloadTask) {
+			t.Progress.Phase = "merging"
+			t.Progress.Percent = 98
+			t.Progress.Detail = "合并产物转 H.265（省空间，可能几分钟）"
+		})
+		if transcodeToHevc(out, "合并成片") {
+			h265Note = "；成片已转 H.265"
+		} else {
+			h265Note = "；成片保持原编码"
 		}
+	}
+	total := taskTotal
+	if len(files) > total {
+		total = len(files)
 	}
 	updateTask(id, func(t *downloadTask) {
 		t.Status = "done"
 		t.Output = out
 		t.Error = ""
-		t.Progress.Phase = "done"
-		t.Progress.Percent = 100
-		t.Progress.Detail = "合并完成"
+		t.Progress = taskProgress{Phase: "done", Episode: len(files), Total: total, Percent: 100,
+			Detail: fmt.Sprintf("完成（%d 集%s）%s", len(files), missingText, h265Note)}
 	})
 }
 
@@ -745,9 +2245,11 @@ func findLocalEpFile(dir string, index int) string {
 
 func importLocalVideos() localImportResult {
 	res := localImportResult{Titles: []string{}}
-	configured := os.Getenv("VEYRA_LOCAL_MERGE_DIR")
-	if configured == "" {
-		configured = "本地合并"
+	configured := "本地合并"
+	if cfg.loaded && cfg.LocalMergeDir != "" {
+		configured = cfg.LocalMergeDir
+	} else if v := os.Getenv("VEYRA_LOCAL_MERGE_DIR"); v != "" {
+		configured = v
 	}
 	root := configured
 	if !filepath.IsAbs(root) {
@@ -832,7 +2334,7 @@ func importLocalVideos() localImportResult {
 		})
 		if existed {
 			// 重扫只刷新文件清单，绝不覆盖正在合并/已完成的运行时状态。
-			updateTask(id, func(t *downloadTask) {
+			updateTaskLazy(id, func(t *downloadTask) {
 				t.Episodes = eps
 				t.Title = title
 				if t.Status == "done" && t.Output != "" {
@@ -868,6 +2370,34 @@ func importLocalVideos() localImportResult {
 		})
 		res.Imported++
 		res.Titles = append(res.Titles, title)
+	}
+	// 清理失效的旧本地导入任务（目录已不存在/旧版 id）：只删任务记录，
+	// 绝不删用户放进来的原文件。
+	var staleIDs []string
+	downloadsStore.view(func(d *downloadsData) {
+		for taskID, t := range d.Tasks {
+			if t == nil || !t.LocalImport {
+				continue
+			}
+			if strings.HasPrefix(taskID, "localdir_") && t.LocalDir != "" {
+				if _, err := os.Stat(t.LocalDir); err == nil {
+					continue
+				}
+			}
+			staleIDs = append(staleIDs, taskID)
+		}
+	})
+	purged := len(staleIDs)
+	if purged > 0 {
+		_ = downloadsStore.update(func(d *downloadsData) error {
+			for _, taskID := range staleIDs {
+				delete(d.Tasks, taskID)
+			}
+			return nil
+		})
+	}
+	if purged > 0 {
+		log.Printf("[download] 已清理 %d 个失效的旧本地任务", purged)
 	}
 	return res
 }
@@ -1097,6 +2627,9 @@ func handleDeleteDownloadTask(c *Ctx) {
 		jsonErr(c, http.StatusNotFound, "任务不存在")
 		return
 	}
+	dlCtrlMu.Lock()
+	dlCancel[id] = true
+	dlCtrlMu.Unlock()
 	var dir, output string
 	var local bool
 	withTask(id, func(t *downloadTask) { dir = taskDir(t); output = t.Output; local = t.LocalImport })
@@ -1251,7 +2784,9 @@ func handleMergeDownload(c *Ctx) {
 		jsonErr(c, http.StatusBadRequest, "当前状态不可合并（需先完成下载）")
 		return
 	}
-	keep := true
+	// keepEpisodes：客户端弹窗里选的「合并后是否删除分集」，不传用服务端默认
+	// （VEYRA_KEEP_EPISODES，默认保留——分批下载靠它凑整季）
+	keep := keepEpisodesDefault()
 	if v, ok := body["keepEpisodes"]; ok {
 		if b, ok := v.(bool); ok {
 			keep = b
@@ -1295,8 +2830,11 @@ func handleRetryFailed(c *Ctx) {
 	var failedCount int
 	withTask(id, func(t *downloadTask) { status = t.Status; failedCount = len(t.FailedEpisodes) })
 	if status == "downloading" {
+		// 正在下载时也能点：叫停这一轮（worker 在集/尝试边界检查），
+		// 等它退出后 defer 自动重排，只补没下的集。
 		dlCtrlMu.Lock()
 		retryRequested[id] = true
+		dlCancel[id] = true
 		dlCtrlMu.Unlock()
 		updateTask(id, func(t *downloadTask) { t.Progress.Detail = "正在停止当前下载，随后只重试失败集…" })
 		jsonOK(c, map[string]any{"task": taskSnapshot(id)})
@@ -1324,6 +2862,10 @@ func handleRetryFailed(c *Ctx) {
 				e.OK = false
 				e.Failed = false
 				e.Error = ""
+				// 清掉旧取流地址：签名 URL 会过期/被风控，重试必须重新取流换新地址。
+				e.URL = ""
+				e.Key = ""
+				e.AltURLs = nil
 			}
 		}
 		t.Status = "queued"

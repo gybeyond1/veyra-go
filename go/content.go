@@ -1132,6 +1132,155 @@ func cgSearchSuggest(q string) map[string]any {
 	return map[string]any{"items": items, "query": q}
 }
 
+/* ---------------- 搜索入口：编号直达 / App 补充 / 5 分钟缓存（对齐 index.js） ---------------- */
+
+var (
+	cgReDirectID    = regexp.MustCompile(`^\d{8,20}$`)
+	cgReDirectParam = regexp.MustCompile(`[?&](?:series_id|id)=(\d{8,20})`)
+	cgReDirectPath  = regexp.MustCompile(`/detail/(\d{8,20})`)
+	cgReHTTPURL     = regexp.MustCompile(`(?i)^https?://`)
+	cgReHTTPPlain   = regexp.MustCompile(`(?i)^http://`)
+)
+
+const (
+	cgSearchTTL = 5 * 60 * 1000 // ms：一次搜索后端要打十几次上游，5 分钟内重复直接复用
+	cgSearchMax = 60
+)
+
+var cgSearchCache = struct {
+	mu    sync.Mutex
+	data  map[string]cgSearchEntry
+	order []string
+}{data: map[string]cgSearchEntry{}}
+
+type cgSearchEntry struct {
+	At   int64
+	Data map[string]any
+}
+
+// cgDirectSeriesID 直接贴编号或分享链接：UGC 合集不参与搜索索引，站内搜不到，
+// 只能按 series_id 打开。支持纯数字，以及带 series_id=/id= 或 /detail/<id> 的 URL。
+func cgDirectSeriesID(q string) string {
+	if cgReDirectID.MatchString(q) {
+		return q
+	}
+	if m := cgReDirectParam.FindStringSubmatch(q); m != nil {
+		return m[1]
+	}
+	if m := cgReDirectPath.FindStringSubmatch(q); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// cgAppSearch App 搜索补充：网页目录只收录站内短剧，UGC 合集与部分新剧只在
+// App 的搜索里（经 hongguo-fetch /search）。失败返回空，不拖垮网页结果。
+func cgAppSearch(keyword string) []map[string]any {
+	u := strings.TrimRight(cfg.HGFetchURL, "/") + "/search?q=" + url.QueryEscape(keyword) + "&page=1"
+	fr, err := curlFetch(u, fetchOptions{Timeout: 30 * time.Second, MaxBytes: 4 << 20})
+	if err != nil || fr == nil {
+		log.Printf("[search] App 搜索兜底失败: %v", err)
+		return nil
+	}
+	v, err := cgParseJSON(string(fr.Body)) // 保 19 位 id 精度
+	if err != nil {
+		log.Printf("[search] App 搜索兜底失败: %v", err)
+		return nil
+	}
+	out := []map[string]any{}
+	for _, raw := range asSlice(asMap(v)["items"]) {
+		it := asMap(raw)
+		if it != nil && cgReNumericID.MatchString(asString(it["id"])) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// cgNormalizeAppCover App 搜索补充项封面字段/形态不一（空、相对 uri、签名 HEIC），
+// 统一归一，否则相关作品墙全是首字占位。
+func cgNormalizeAppCover(it map[string]any) {
+	var covRaw any
+	for _, k := range []string{"cover", "series_cover", "cover_url", "thumb_url", "poster", "image", "cover_uri", "thumb_uri"} {
+		if v, ok := it[k]; ok && v != nil && asString(v) != "" {
+			covRaw = v
+			break
+		}
+		if v, ok := it[k]; ok {
+			if _, isMap := v.(map[string]any); isMap {
+				covRaw = v
+				break
+			}
+		}
+	}
+	cov := ""
+	if cm := asMap(covRaw); cm != nil {
+		cov = asString(cm["url"])
+		if cov == "" {
+			cov = asString(cm["uri"])
+		}
+		if cov == "" {
+			if ul := asSlice(cm["url_list"]); len(ul) > 0 {
+				cov = asString(ul[0])
+			}
+		}
+	} else {
+		cov = asString(covRaw)
+	}
+	cov = strings.TrimSpace(strings.ReplaceAll(cov, `\/`, "/"))
+	if cov != "" && !cgReHTTPURL.MatchString(cov) {
+		if strings.HasPrefix(cov, "//") {
+			cov = "https:" + cov
+		} else if strings.Contains(cov, "novel-pic/") {
+			cov = "https://p3-novel.byteimg.com/" + strings.TrimLeft(cov, "/")
+		}
+	}
+	it["cover"] = cgReHTTPPlain.ReplaceAllString(cov, "https://")
+}
+
+// cgSearchCached 完整搜索：网页目录穷举 + App 补充按 id 去重，5 分钟缓存（上限 60 条 FIFO）。
+func cgSearchCached(q string) map[string]any {
+	cgSearchCache.mu.Lock()
+	if hit, ok := cgSearchCache.data[q]; ok && nowMs()-hit.At < cgSearchTTL {
+		data := hit.Data
+		cgSearchCache.mu.Unlock()
+		return data
+	}
+	cgSearchCache.mu.Unlock()
+
+	data := cgSearch(q, 1)
+	if extra := cgAppSearch(q); len(extra) > 0 {
+		items := cgCardSlice(data["items"])
+		seen := map[string]bool{}
+		for _, it := range items {
+			seen[asString(it["id"])] = true
+		}
+		for _, it := range extra {
+			id := asString(it["id"])
+			if seen[id] {
+				continue
+			}
+			cgNormalizeAppCover(it)
+			seen[id] = true
+			items = append(items, it)
+		}
+		data["items"] = items
+		data["counts"] = map[string]any{"total": len(items)}
+	}
+	cgSearchCache.mu.Lock()
+	if _, ok := cgSearchCache.data[q]; !ok {
+		cgSearchCache.order = append(cgSearchCache.order, q)
+	}
+	cgSearchCache.data[q] = cgSearchEntry{At: nowMs(), Data: data}
+	for len(cgSearchCache.data) > cgSearchMax && len(cgSearchCache.order) > 0 {
+		oldest := cgSearchCache.order[0]
+		cgSearchCache.order = cgSearchCache.order[1:]
+		delete(cgSearchCache.data, oldest)
+	}
+	cgSearchCache.mu.Unlock()
+	return data
+}
+
 // ---------------- 业务编排 ----------------
 
 func cgCategory(q cgQuery) (map[string]any, error) {
@@ -1491,14 +1640,25 @@ func registerContentRoutes(r *router) {
 			q = strings.TrimSpace(c.query("query"))
 		}
 		if q == "" {
-			jsonOK(c, map[string]any{"items": []any{}, "query": "", "base": ""})
+			jsonOK(c, map[string]any{"items": []any{}})
+			return
+		}
+		// 编号/分享链接直达在长度校验与缓存之前（长链接也认）。
+		if direct := cgDirectSeriesID(q); direct != "" {
+			jsonOK(c, map[string]any{
+				"items": []map[string]any{{
+					"id": direct, "title": "剧集 " + direct, "cover": "", "description": "",
+					"type": "", "badge": "按编号直达", "episodeCount": 0, "tags": []string{},
+				}},
+				"query": q, "direct": true,
+			})
 			return
 		}
 		if len([]rune(q)) > 80 {
 			jsonErr(c, 400, "搜索词过长")
 			return
 		}
-		jsonOK(c, cgSearch(q, toInt(c.query("page"))))
+		jsonOK(c, cgSearchCached(q))
 	})
 
 	r.GET("/api/web/hongguo/category", func(c *Ctx) {

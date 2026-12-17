@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '后端版本号（写入镜像供登录页脚显示，留空用短 SHA）'
+        description: '后端版本号（写入镜像供登录页脚显示，留空取 Veyra 最新 Release 版本）'
         required: false
         type: string
 
@@ -50,7 +50,9 @@ jobs:
       - name: Resolve backend version
         run: |
           VER="${{ github.event.inputs.version }}"
-          if [ -z "$VER" ]; then VER="$(git rev-parse --short HEAD)"; fi
+          if [ -z "$VER" ]; then
+            VER="$(curl -fsSL https://api.github.com/repos/gybeyond1/Veyra/releases/latest | sed -n 's/.*"tag_name": *"v\?\([^"]*\)".*/\1/p' | head -1)"
+          fi
           echo "BACKEND_VERSION=$VER" >> "$GITHUB_ENV"
       - name: Build image (push only when secrets configured)
         uses: docker/build-push-action@v6

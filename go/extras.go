@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -19,8 +20,49 @@ const (
 
 var (
 	reservationCheckCache = map[string]reservationCheck{}
+	reservationCheckOrder []string
 	resCheckMu            = &sync.Mutex{}
 )
+
+/*
+UGC 合集分集登记表（原版 hongguo-app.js albumVids）：合集分集取流时要按 PUGC
+
+	分组（1001）+ video_id_type=1，按普通短剧语义（1004）请求只会回 101000 或
+	200+空正文——表现就是「详情有 10 集，点哪集都播不了」。详情走 albumInfo 时
+	把这些 vid 记下来，取流就能自动换语义。
+*/
+const albumVidLimit = 4000
+
+var (
+	albumVids     = map[string]bool{}
+	albumVidOrder []string
+	albumVidMu    = &sync.Mutex{}
+	reAlbumVidID  = regexp.MustCompile(`^\d{4,25}$`)
+)
+
+func markAlbumVids(vids []string) {
+	albumVidMu.Lock()
+	defer albumVidMu.Unlock()
+	for _, vid := range vids {
+		id := strings.TrimSpace(vid)
+		if !reAlbumVidID.MatchString(id) || albumVids[id] {
+			continue
+		}
+		albumVids[id] = true
+		albumVidOrder = append(albumVidOrder, id)
+	}
+	for len(albumVids) > albumVidLimit && len(albumVidOrder) > 0 {
+		oldest := albumVidOrder[0]
+		albumVidOrder = albumVidOrder[1:]
+		delete(albumVids, oldest)
+	}
+}
+
+func isAlbumVid(vid string) bool {
+	albumVidMu.Lock()
+	defer albumVidMu.Unlock()
+	return albumVids[strings.TrimSpace(vid)]
+}
 
 type reservationCheck struct {
 	At        int64
@@ -217,17 +259,26 @@ func reservationNowAvailable(source, id string) bool {
 	}
 	resCheckMu.Unlock()
 
+	// 公开源走 seriesInfo→albumInfo，和详情页同源：UGC 合集在 video_detail 里是空壳，
+	// 只查分集会永远判未上线。
 	available := false
 	if eps, _, err := episodeVids(id); err == nil && len(eps) > 0 {
 		available = true
 	}
-	resCheckMu.Lock()
-	reservationCheckCache[key] = reservationCheck{At: nowMs(), Available: available}
-	if len(reservationCheckCache) > 400 {
-		for k := range reservationCheckCache {
-			delete(reservationCheckCache, k)
-			break
+	if !available {
+		if alb, err := albumInfo(id); err == nil && len(alb.Vids) > 0 {
+			available = true
 		}
+	}
+	resCheckMu.Lock()
+	if _, ok := reservationCheckCache[key]; !ok {
+		reservationCheckOrder = append(reservationCheckOrder, key)
+	}
+	reservationCheckCache[key] = reservationCheck{At: nowMs(), Available: available}
+	for len(reservationCheckCache) > 400 && len(reservationCheckOrder) > 0 {
+		oldest := reservationCheckOrder[0]
+		reservationCheckOrder = reservationCheckOrder[1:]
+		delete(reservationCheckCache, oldest)
 	}
 	resCheckMu.Unlock()
 	return available

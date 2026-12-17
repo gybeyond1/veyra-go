@@ -5,12 +5,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +68,21 @@ func v5Device(purpose string) map[string]string {
 	return d
 }
 
+// hgParseJSONBytes 解析上游 JSON 并保住 19 位 ID 精度（对齐原版 parseJsonPreservingIds）：
+// >=16 位整数转字符串，小整数保留数值。禁止对上游响应直接 json.Unmarshal（float64 丢精度）。
+func hgParseJSONBytes(b []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var root map[string]any
+	if err := dec.Decode(&root); err != nil {
+		return nil, err
+	}
+	if m, ok := normalizeNumbers(root).(map[string]any); ok {
+		return m, nil
+	}
+	return root, nil
+}
+
 // signedPost 用 V5 签名发起 POST，返回解析后的 JSON。
 func signedPost(base string, values map[string]string, body []byte, purpose string, layout int, extra map[string]string) (map[string]any, error) {
 	var reqURL string
@@ -86,8 +103,8 @@ func signedPost(base string, values map[string]string, body []byte, purpose stri
 	if err != nil {
 		return nil, err
 	}
-	var root map[string]any
-	if err := json.Unmarshal(fr.Body, &root); err != nil {
+	root, err := hgParseJSONBytes(fr.Body)
+	if err != nil {
 		return nil, fmt.Errorf("响应非 JSON: %s", truncate(string(fr.Body), 120))
 	}
 	return root, nil
@@ -109,8 +126,8 @@ func signedGet(base string, values map[string]string, body []byte, purpose strin
 	if err != nil {
 		return nil, err
 	}
-	var root map[string]any
-	if err := json.Unmarshal(fr.Body, &root); err != nil {
+	root, err := hgParseJSONBytes(fr.Body)
+	if err != nil {
 		return nil, fmt.Errorf("响应非 JSON: %s", truncate(string(fr.Body), 120))
 	}
 	return root, nil
@@ -150,7 +167,7 @@ func episodeVids(seriesID string) ([]epEntry, map[string]any, error) {
 		}
 		eps = append(eps, epEntry{Index: len(eps) + 1, ID: id})
 	}
-	meta := map[string]any{"title": asString(vd["series_title"]), "cover": asString(vd["series_cover"]), "episodeCnt": toInt(vd["episode_cnt"])}
+	meta := map[string]any{"title": asString(vd["series_title"]), "cover": asString(vd["series_cover"]), "episodeCnt": toInt(vd["episode_cnt"]), "label": asString(vd["episode_right_text"])}
 	if len(eps) > 0 {
 		epCacheMu.Lock()
 		seriesEpCache[seriesID] = &epCache{At: nowMs(), Eps: eps}
@@ -205,17 +222,45 @@ func handleDetail(c *Ctx) {
 	}
 	album := false
 	episodeCnt := toInt(sd["episode_cnt"])
+	synthRaw := func(title, cover string) map[string]any {
+		return map[string]any{"detail_page": map[string]any{"seriesDetail": map[string]any{
+			"series_id": id, "series_name": title, "series_cover": cover, "series_intro": "",
+		}}}
+	}
 	if len(vids) == 0 || (episodeCnt > 0 && len(vids) < episodeCnt) {
+		// 网页版只收录部分片源：用 App 详情接口兜底拿分集（原版 seriesInfo）。
 		epEntries, meta, e := episodeVids(id)
-		if e == nil && len(epEntries) > len(vids) {
-			vids = vids[:0]
-			for _, x := range epEntries {
-				vids = append(vids, x.ID)
+		if e != nil {
+			// 原版 seriesInfo 抛错时只记日志、不判 unavailable，下面按网页结果收尾。
+			log.Printf("[detail] videoDetail 兜底失败: %v", e)
+		} else {
+			if len(epEntries) > len(vids) {
+				vids = vids[:0]
+				for _, x := range epEntries {
+					vids = append(vids, x.ID)
+				}
 			}
-			if raw == nil || asMap(raw["detail_page"]) == nil {
-				raw = map[string]any{"detail_page": map[string]any{"seriesDetail": map[string]any{
-					"series_id": id, "series_name": meta["title"], "series_cover": meta["cover"], "series_intro": "",
-				}}}
+			if asMap(raw["detail_page"]) == nil && asString(meta["title"]) != "" {
+				raw = synthRaw(asString(meta["title"]), asString(meta["cover"]))
+			}
+			if len(vids) == 0 {
+				/* video_detail 空壳多两种：还没上线的待播剧，和 UGC 合集（个人创作者的
+				   多集视频）。后者的分集挂在 album_detail 下，再问一次就能拿到。 */
+				if alb, ae := albumInfo(id); ae == nil && len(alb.Vids) > 0 {
+					vids = alb.Vids
+					album = true
+					if alb.Title != "" {
+						raw = synthRaw(alb.Title, alb.Cover)
+					}
+				} else if len(previewVids) == 0 {
+					/* 剧在库里但一集都没有（待播 / 已下线）：别回 404，让客户端把详情页
+					   打开、写一句「暂时没有可播放的剧集」。label 带 episode_right_text。 */
+					if raw == nil {
+						raw = map[string]any{}
+					}
+					jsonOK(c, map[string]any{"raw": raw, "vids": []string{}, "unavailable": true, "label": asString(meta["label"])})
+					return
+				}
 			}
 		}
 	}
@@ -226,7 +271,121 @@ func handleDetail(c *Ctx) {
 		jsonErr(c, 404, "没有这个剧集")
 		return
 	}
+	if raw == nil {
+		raw = map[string]any{}
+	}
+	if vids == nil {
+		vids = []string{}
+	}
+	/* album=true 告诉客户端这批 vid 属于 UGC 合集，本地直连取流时要换 PUGC 分组。 */
 	jsonOK(c, map[string]any{"raw": raw, "vids": vids, "album": album})
+	if len(vids) > 0 {
+		go mapVidsToEpisodes(id, append([]string(nil), vids...))
+	}
+}
+
+// albumInfoResult UGC 合集详情（原版 hongguo-app.js albumInfo 同形状）。
+type albumInfoResult struct {
+	Vids       []string
+	Title      string
+	Cover      string
+	Label      string
+	EpisodeCnt int
+}
+
+// albumInfo 问 album_detail 拿 UGC 合集分集：album_id 就是搜索结果给的 series_id。
+func albumInfo(albumID string) (albumInfoResult, error) {
+	body, _ := json.Marshal(map[string]any{
+		"album_id": albumID, "need_video_detail_info": true,
+		"series_ids": []string{}, "biz_param": map[string]any{"video_platform": 3},
+	})
+	// 原版 hgApp 设备版本 73532，与 cast 同档。
+	root, err := signedPost(hgAPIHost+"/novel/player/album_detail/v1/", v5Device("cast"), body, "cast", 0,
+		map[string]string{
+			"User-Agent":    "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)",
+			"Accept":        "application/json",
+			"Content-Type":  "application/json; charset=utf-8",
+			"X-XS-From-Web": "0",
+			"Sdk-Version":   "2",
+		})
+	if err != nil {
+		return albumInfoResult{}, err
+	}
+	return parseAlbumInfo(root), nil
+}
+
+// parseAlbumInfo 解析 album_detail 响应并登记合集 vid（取流自动换 PUGC 语义）。
+func parseAlbumInfo(root map[string]any) albumInfoResult {
+	data := asMap(root["data"])
+	ad := asMap(data["album_data"])
+	vdd := asMap(data["video_detail_data"])
+	var vids []string
+	/* 目录项自带的 video_list 里 vid 是空的，只有 video_detail_data 里那个（第一个
+	   子作品）才是真 vid；每个子作品的 series_id_str 与其 vid 完全一致
+	   （content_type 1001 的 PUGC 子作品，series 号即播放号），其余项用它顶上。 */
+	for _, rawItem := range asSlice(ad["video_detail_list"]) {
+		it := asMap(rawItem)
+		sid := asString(it["series_id_str"])
+		if sid == "" {
+			sid = asString(it["series_id"])
+		}
+		vid := ""
+		if one := asMap(vdd[sid]); one != nil {
+			wl := asSlice(asMap(one["video_data"])["video_list"])
+			if len(wl) > 0 {
+				vid = asString(asMap(wl[0])["vid"])
+			}
+		}
+		if vid == "" {
+			vid = sid
+		}
+		if vid != "" {
+			vids = append(vids, vid)
+		}
+	}
+	// episode_entrance_text 是数组（['合集', 标题, '更新至10集']），挑带「集」的那条当标签。
+	pickLabel := func(v any) string {
+		label := ""
+		for _, e := range asSlice(v) {
+			if t := asString(e); strings.Contains(t, "集") {
+				label = t
+			}
+		}
+		return label
+	}
+	label := pickLabel(ad["episode_entrance_text"])
+	if label == "" {
+		label = pickLabel(ad["sub_title_list"])
+	}
+	if label == "" && len(vids) > 0 {
+		label = fmt.Sprintf("共 %d 集", len(vids))
+	}
+	markAlbumVids(vids)
+	return albumInfoResult{
+		Vids: vids, Title: asString(ad["title"]), Cover: asString(ad["cover"]),
+		Label: label, EpisodeCnt: toInt(ad["episode_cnt"]),
+	}
+}
+
+// mapVidsToEpisodes 详情页顺带把 vid → episode_id 映射记下，播放时直接用，省一次分集查询。
+func mapVidsToEpisodes(seriesID string, vids []string) {
+	eps := episodesFromHGFetch(seriesID)
+	if len(eps) == 0 || len(eps) != len(vids) {
+		return
+	}
+	epCacheMu.Lock()
+	for i, e := range eps {
+		if e.ID != "" {
+			vidEpCache[vids[i]] = e.ID
+		}
+	}
+	for len(vidEpCache) > 5000 {
+		for k := range vidEpCache {
+			delete(vidEpCache, k)
+			break
+		}
+	}
+	epCacheMu.Unlock()
 }
 
 // extractRouterData 从 HTML 里提取 _ROUTER_DATA = {...}（大括号配平，处理字符串转义）。
@@ -353,8 +512,8 @@ func redbookComments(groupID, seriesID string, payload map[string]any, source, c
 	if err != nil {
 		return nil, err
 	}
-	var root map[string]any
-	if err := json.Unmarshal(fr.Body, &root); err != nil {
+	root, err := hgParseJSONBytes(fr.Body)
+	if err != nil {
 		return nil, fmt.Errorf("评论返回格式错误")
 	}
 	return root, nil
@@ -409,16 +568,16 @@ func handleComments(c *Ctx) {
 			avatar = ""
 		}
 		stats := asMap(cm["statistics"])
-		likes := toInt(stats["digg_count"])
-		if _, ok := stats["digg_count"]; !ok {
-			likes = toInt(stats["like_count"])
+		likes := toInt(common["digg_count"])
+		if v, ok := stats["like_count"]; ok && v != nil {
+			likes = toInt(v)
 		}
-		if _, ok := stats["digg_count"]; !ok {
-			likes = toInt(common["digg_count"])
+		if v, ok := stats["digg_count"]; ok && v != nil {
+			likes = toInt(v)
 		}
-		cc := content
-		if len(cc) > 2000 {
-			cc = cc[:2000]
+		cc := strings.TrimSpace(content)
+		if r := []rune(cc); len(r) > 2000 {
+			cc = string(r[:2000])
 		}
 		created := toInt64(common["create_timestamp"])
 		items = append(items, map[string]any{
@@ -444,6 +603,12 @@ func asBool(v any) bool {
 		return x
 	case float64:
 		return x != 0
+	case int:
+		return x != 0
+	case int64:
+		return x != 0
+	case json.Number:
+		return string(x) != "0" && string(x) != ""
 	case string:
 		return x == "true" || x == "1"
 	}
@@ -451,6 +616,59 @@ func asBool(v any) bool {
 }
 
 // ---------- 弹幕 ----------
+
+// parseDanmaku 按原版规则过滤弹幕并算 nextMS：
+//   - common.status !== 1 的（已删除）不显示；
+//   - 文本控制字符/行分隔符换空格后 trim，空文本丢弃；
+//   - 只收 [start, end) 内、id 非空且不重复的，最多 90 条；
+//   - end = min(extra.next_query_danmaku_list_time || duration, duration)，
+//     next <= start 时回退 duration，nextMS 回 end（不是上游原值）。
+func parseDanmaku(root map[string]any, start, duration int) ([]map[string]any, int64) {
+	data := asMap(root["data"])
+	extra := asMap(data["extra"])
+	next := toInt64(extra["next_query_danmaku_list_time"])
+	if next == 0 {
+		next = int64(duration)
+	}
+	if next <= int64(start) {
+		next = int64(duration)
+	}
+	end := next
+	if end > int64(duration) {
+		end = int64(duration)
+	}
+	items := []map[string]any{}
+	seen := map[string]bool{}
+	for _, w := range asSlice(data["data_list"]) {
+		cm := asMap(asMap(w)["comment"])
+		if cm == nil {
+			continue
+		}
+		common := asMap(cm["common"])
+		if toInt(common["status"]) != 1 { // 与原版一致：删掉的弹幕不显示
+			continue
+		}
+		t := toInt64(asMap(cm["expand"])["offset_time"])
+		rawText, _ := asMap(common["content"])["text"].(string)
+		text := strings.TrimSpace(strings.Map(func(r rune) rune {
+			if r <= 0x1f || r == '\u2028' || r == '\u2029' {
+				return ' '
+			}
+			return r
+		}, rawText))
+		id := asString(cm["comment_id"])
+		if id == "" || text == "" || t < int64(start) || t >= end || seen[id] {
+			continue
+		}
+		seen[id] = true
+		items = append(items, map[string]any{"id": id, "text": text, "timeMS": t})
+		if len(items) >= 90 {
+			break
+		}
+	}
+	return items, end
+}
+
 func handleDanmaku(c *Ctx) {
 	series := strings.TrimSpace(c.query("series"))
 	episode := strings.TrimSpace(c.query("episode"))
@@ -483,41 +701,7 @@ func handleDanmaku(c *Ctx) {
 		jsonErr(c, 502, "弹幕接口返回 "+toString(root["code"]))
 		return
 	}
-	data := asMap(root["data"])
-	items := []map[string]any{}
-	seen := map[string]bool{}
-	for _, w := range asSlice(data["data_list"]) {
-		cm := asMap(asMap(w)["comment"])
-		if cm == nil {
-			continue
-		}
-		common := asMap(cm["common"])
-		expand := asMap(cm["expand"])
-		t := toInt64(expand["offset_time"])
-		if t < int64(start) || t >= int64(duration) {
-			continue
-		}
-		text := strings.Map(func(r rune) rune {
-			if r < 32 && r != '\t' {
-				return -1
-			}
-			return r
-		}, asString(asMap(common["content"])["text"]))
-		if text == "" {
-			continue
-		}
-		id := asString(cm["comment_id"])
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		items = append(items, map[string]any{"id": id, "text": text, "timeMS": t})
-		if len(items) >= 90 {
-			break
-		}
-	}
-	extra := asMap(data["extra"])
-	nextMS := toInt64(extra["next_query_danmaku_list_time"])
+	items, nextMS := parseDanmaku(root, start, duration)
 	jsonOK(c, map[string]any{"items": items, "nextMS": nextMS, "durationMS": int64(duration)})
 }
 
@@ -536,104 +720,165 @@ func handleCast(c *Ctx) {
 	jsonOK(c, result)
 }
 
-func getCast(seriesID string) (map[string]any, error) {
-	values := v5Device("cast")
-	body := []byte(`{"series_id":"` + seriesID + `"}`)
-	root, err := signedPost(hgAPIHost+"/novel/player/video_detail/v1/", values, body, "cast", 0,
-		map[string]string{"User-Agent": "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"})
-	if err != nil {
-		return nil, err
+// cast 接口多域名回退（原版 cast.js HOSTS 顺序 a/c/b），签名 73532 版。
+var hgCastHosts = []string{
+	"https://api5-normal-sinfonlinea.fqnovel.com",
+	"https://api5-normal-sinfonlinec.fqnovel.com",
+	"https://api5-normal-sinfonlineb.fqnovel.com",
+}
+
+const hgCastUA = "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"
+
+// castRequest 签名请求 cast 系接口：多域名回退、非 2xx/非 JSON/code!==0 换域名，
+// 响应保 19 位 ID 精度。全挂返回 nil，调用方静默降级为空数组。
+func castRequest(path string, extra map[string]string, body []byte) map[string]any {
+	for _, host := range hgCastHosts {
+		values := v5Device("cast")
+		for k, v := range extra {
+			values[k] = v
+		}
+		reqURL, headers := SignWithMillis(host+path, values, body, time.Now().UnixMilli())
+		headers["User-Agent"] = hgCastUA
+		headers["Accept"] = "application/json"
+		headers["x-ss-dp"] = "8662"
+		headers["lc"] = "101"
+		opts := fetchOptions{Headers: headers, Proxy: cfg.BackendProxy, Timeout: 15 * time.Second, MaxBytes: 8 << 20}
+		if body != nil {
+			opts.Method = "POST"
+			opts.Body = body
+			headers["Content-Type"] = "application/json"
+		}
+		fr, err := curlFetch(reqURL, opts)
+		if err != nil || fr == nil || fr.Status < 200 || fr.Status >= 300 || len(fr.Body) == 0 || fr.Body[0] != '{' {
+			continue
+		}
+		root, err := hgParseJSONBytes(fr.Body)
+		if err != nil {
+			continue
+		}
+		if code, ok := root["code"]; ok && toInt(code) != 0 {
+			continue
+		}
+		if _, ok := root["code"]; !ok {
+			continue // 原版 Number(j.code ?? -1) === 0 才认
+		}
+		return root
 	}
-	vd := asMap(asMap(root["data"])["video_data"])
-	contentType := toInt(vd["content_type"])
+	return nil
+}
+
+func httpsAvatar(v string) string {
+	if strings.HasPrefix(v, "http:") {
+		return "https:" + v[len("http:"):]
+	}
+	return v
+}
+
+var reRolePrefix = regexp.MustCompile(`^饰\s*`)
+
+// celebrityActors 真人剧演员：video_detail.celebrities[]（duty 空，前端显示「角色 + 本名」）。
+func celebrityActors(vdata map[string]any) []map[string]any {
 	actors := []map[string]any{}
-	for _, cel := range asSlice(vd["celebrities"]) {
+	for _, cel := range asSlice(vdata["celebrities"]) {
 		m := asMap(cel)
 		name := asString(m["nickname"])
 		if name == "" {
 			name = asString(m["name"])
 		}
-		role := strings.TrimPrefix(asString(m["sub_title"]), "饰 ")
+		if name == "" {
+			continue
+		}
+		role := asString(m["sub_title"])
 		if role == "" {
 			role = asString(m["role_name"])
 		}
-		avatar := strings.Replace(asString(m["avatar"]), "http://", "https://", 1)
-		uid, encID := uidFromSchema(asString(m["schema"])), asString(m["encrypted_celebrity_id"])
 		actors = append(actors, map[string]any{
-			"name": name, "role": role, "avatar": normalizeCover(avatar),
-			"uid": uid, "encId": encID, "intro": asString(m["intro"]), "duty": "",
+			"name": name, "duty": "",
+			"role":   reRolePrefix.ReplaceAllString(role, ""),
+			"avatar": httpsAvatar(asString(m["avatar"])),
+			"uid":    uidFromSchema(asString(m["schema"])),
+			"encId":  asString(m["encrypted_celebrity_id"]),
+			"intro":  asString(m["intro"]),
 		})
 	}
-	// celebrity/list 补出品方（真人剧只补出品方组）
-	q := v5Device("cast")
-	q["series_id"] = seriesID
-	q["list_type"] = "3"
-	q["offset"] = "0"
-	q["count"] = "50"
-	reqURL, headers := SignWithMillis(hgAPIHost+"/reading/user/celebrity/list/v1/", q, nil, time.Now().UnixMilli())
-	fr, err := curlFetch(reqURL, fetchOptions{Headers: headers, Proxy: cfg.BackendProxy, Timeout: 15 * time.Second})
-	if err == nil {
-		var lr map[string]any
-		if json.Unmarshal(fr.Body, &lr) == nil {
-			for _, group := range asSlice(asMap(lr["data"])["main_creator_user_list"]) {
-				gm := asMap(group)
-				duty := asString(gm["group_type"])
-				if contentType != 0 && duty != "出品方" {
-					continue
-				}
-				for _, u := range asSlice(gm["ugc_user_infos"]) {
-					base := asMap(asMap(u)["base_info"])
-					name := asString(base["name"])
-					if name == "" {
-						name = asString(base["nickname"])
-					}
-					if name == "" {
-						continue
-					}
-					uid := asString(base["user_id"])
-					if uid == "" {
-						uid = asString(base["uid"])
-					}
-					actors = append(actors, map[string]any{
-						"name": name, "role": "", "avatar": normalizeCover(asString(base["avatar_thumb"]) + asString(base["avatar"])),
-						"uid": uid, "encId": "", "intro": asString(base["description"]), "duty": duty,
-					})
-				}
-			}
-		}
-	}
-	dutyRank := map[string]int{"出品方": 0, "主演": 1, "配角": 2}
-	// 稳定排序：按 duty 排名，未知的排最后
-	for i := 0; i < len(actors); i++ {
-		for j := i + 1; j < len(actors); j++ {
-			ri, oki := dutyRank[asString(actors[i]["duty"])]
-			rj, okj := dutyRank[asString(actors[j]["duty"])]
-			if !oki {
-				ri = 99
-			}
-			if !okj {
-				rj = 99
-			}
-			if rj < ri {
-				actors[i], actors[j] = actors[j], actors[i]
-			}
-		}
-	}
-	// 去重（按 uid/name）
+	return actors
+}
+
+// mergeCastGroups 并入 celebrity/list 分组（主演/配角/出品方）：
+// 已有真人演员时只补「出品方」一组（其余会和 role 演员重复、还会冒出编剧/导演），
+// 没有演员（漫剧等）时取全部分组。按姓名去重，出品方永远排第一。
+func mergeCastGroups(actors []map[string]any, groups []any) []map[string]any {
+	producerOnly := len(actors) > 0
 	seen := map[string]bool{}
-	uniq := []map[string]any{}
 	for _, a := range actors {
-		key := asString(a["uid"])
-		if key == "" {
-			key = asString(a["name"])
-		}
-		if key == "" || seen[key] {
+		seen[asString(a["name"])] = true
+	}
+	for _, group := range groups {
+		gm := asMap(group)
+		duty := asString(gm["group_type"])
+		if producerOnly && duty != "出品方" {
 			continue
 		}
-		seen[key] = true
-		uniq = append(uniq, a)
+		for _, u := range asSlice(gm["ugc_user_infos"]) {
+			um := asMap(u)
+			base := asMap(um["base_info"])
+			// 出品方字段在 base_info.user_name / user_avatar（不是 name/avatar_thumb）。
+			name := asString(base["user_name"])
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			uid := asString(um["user_id"])
+			if uid == "" {
+				uid = asString(base["user_id"])
+			}
+			actors = append(actors, map[string]any{
+				"name": name, "duty": duty, "role": "",
+				"avatar": httpsAvatar(asString(base["user_avatar"])),
+				"uid":    uid, "encId": "", "intro": asString(base["description"]),
+			})
+		}
 	}
-	return map[string]any{"contentType": contentType, "actors": uniq}, nil
+	// 排序：出品方 → 主演 → 配角 → 其它；同组内保持原顺序（稳定排序）。
+	dutyRank := map[string]int{"出品方": 0, "主演": 1, "配角": 2}
+	sort.SliceStable(actors, func(i, j int) bool {
+		ri, oki := dutyRank[asString(actors[i]["duty"])]
+		if !oki {
+			ri = 9
+		}
+		rj, okj := dutyRank[asString(actors[j]["duty"])]
+		if !okj {
+			rj = 9
+		}
+		return ri < rj
+	})
+	return actors
+}
+
+func getCast(seriesID string) (map[string]any, error) {
+	if !regexp.MustCompile(`^\d+$`).MatchString(seriesID) {
+		return map[string]any{"contentType": 0, "actors": []map[string]any{}}, nil
+	}
+	body := []byte(`{"series_id":"` + seriesID + `"}`)
+	vd := castRequest("/novel/player/video_detail/v1/", nil, body)
+	vdata := asMap(asMap(vd["data"])["video_data"])
+	contentType := toInt(vdata["content_type"])
+	actors := celebrityActors(vdata)
+	/* celebrity/list?list_type=3（主演/配角/出品方分组）：
+	   漫剧 video_detail 没有 celebrities，这里取全部分组作为演员表；
+	   真人剧已有演员+角色但不含出品方，这里只补「出品方」一组。 */
+	if len(actors) == 0 || contentType == 1 {
+		lr := castRequest("/reading/user/celebrity/list/v1/", map[string]string{
+			"series_id": seriesID, "list_type": "3", "offset": "0", "count": "50",
+		}, nil)
+		actors = mergeCastGroups(actors, asSlice(asMap(lr["data"])["main_creator_user_list"]))
+	} else {
+		actors = mergeCastGroups(actors, nil)
+	}
+	if actors == nil {
+		actors = []map[string]any{}
+	}
+	return map[string]any{"contentType": contentType, "actors": actors}, nil
 }
 
 func uidFromSchema(schema string) string {
@@ -644,16 +889,19 @@ func uidFromSchema(schema string) string {
 	return u.Query().Get("uid")
 }
 
+// normalizeCover 把带签名的 HEIC 原图地址换成网站列表在用的 JPEG 模板
+// （原版 cast.js 同款）：p*-reading-sign.fqnovelpic.com/…~tplv-*.heic 换域名+换模板，
+// 换不动原样返回。注意演员/出品方头像不走这里（只 http→https，出品方 tos 头像换域名会 403）。
 func normalizeCover(cover string) string {
-	if cover == "" {
-		return ""
+	u := httpsAvatar(cover)
+	re := regexp.MustCompile(`^https://(p\d+)-reading-sign\.fqnovelpic\.com(/.*)$`)
+	m := re.FindStringSubmatch(u)
+	if m == nil {
+		return u
 	}
-	// 签名 HEIC 封面换 byteimg JPEG 模板
-	re := regexp.MustCompile(`(p\d+-)reading-sign\.fqnovelpic\.com(/[^?]*?)\.heic`)
-	if m := re.FindStringSubmatch(cover); m != nil {
-		return "https://" + m[1] + "novel.byteimg.com" + m[2] + "~tplv-shrink:640:0.image"
-	}
-	return cover
+	path := strings.SplitN(m[2], "?", 2)[0]
+	path = regexp.MustCompile(`~tplv-[^/]*$`).ReplaceAllString(path, "~tplv-shrink:640:0.image")
+	return "https://" + m[1] + "-novel.byteimg.com" + path
 }
 
 // ---------- 参演作品 ----------
@@ -668,70 +916,79 @@ func handleCastWorks(c *Ctx) {
 	jsonOK(c, map[string]any{"works": works})
 }
 
-func getActorWorks(uid, encID string) []map[string]any {
+// parseProfileWorks 漫剧角色参演作品：data.data_list[].video（注意 data 层）。
+func parseProfileWorks(root map[string]any) []map[string]any {
 	works := []map[string]any{}
-	if uid != "" {
-		values := v5Device("cast")
-		reqURL, headers := SignWithMillis(hgAPIHost+"/novel/commentapi/user/profile/"+url.PathEscape(uid)+"/v1/", values, nil, time.Now().UnixMilli())
-		fr, err := curlFetch(reqURL, fetchOptions{Headers: headers, Proxy: cfg.BackendProxy, Timeout: 15 * time.Second})
-		if err == nil {
-			var root map[string]any
-			if json.Unmarshal(fr.Body, &root) == nil {
-				for _, w := range asSlice(root["data_list"]) {
-					video := asMap(asMap(w)["video"])
-					if video == nil {
-						continue
-					}
-					common := asMap(video["common"])
-					title := asString(common["title"])
-					sid := asString(video["video_id"])
-					if title == "" || sid == "" {
-						continue
-					}
-					var subs []string
-					for _, s := range asSlice(asMap(video["expand"])["sub_title_list"]) {
-						if t := asString(asMap(s)["text"]); t != "" {
-							subs = append(subs, t)
-						}
-					}
-					works = append(works, map[string]any{
-						"title": title, "seriesId": sid, "cover": normalizeCover(asString(common["cover"])),
-						"subTitle": strings.Join(subs, "·"), "playCnt": toInt(asMap(video["stat"])["play_cnt"]),
-					})
-				}
+	for _, w := range asSlice(asMap(root["data"])["data_list"]) {
+		video := asMap(asMap(w)["video"])
+		if video == nil {
+			continue
+		}
+		common := asMap(video["common"])
+		title := asString(common["title"])
+		sid := asString(video["video_id"])
+		if title == "" || !regexp.MustCompile(`^\d+$`).MatchString(sid) {
+			continue
+		}
+		var subs []string
+		for _, s := range asSlice(asMap(video["expand"])["sub_title_list"]) {
+			if t := asString(asMap(s)["text"]); t != "" {
+				subs = append(subs, t)
 			}
 		}
+		works = append(works, map[string]any{
+			"title": title, "cover": normalizeCover(asString(common["cover"])),
+			"seriesId": sid, "copyright": "", "subTitle": strings.Join(subs, "·"),
+			"playCnt": toInt(asMap(video["stat"])["play_cnt"]),
+		})
 	}
-	if encID != "" {
-		q := v5Device("cast")
-		q["encrypted_celebrity_ids"] = encID
-		q["offset"] = "0"
-		q["count"] = "20"
-		q["req_scene"] = "0"
-		reqURL, headers := SignWithMillis(hgAPIHost+"/reading/user/celebrity/works/v1/", q, nil, time.Now().UnixMilli())
-		fr, err := curlFetch(reqURL, fetchOptions{Headers: headers, Proxy: cfg.BackendProxy, Timeout: 15 * time.Second})
-		if err == nil {
-			var root map[string]any
-			if json.Unmarshal(fr.Body, &root) == nil {
-				for _, wk := range asSlice(asMap(root["data"])["works"]) {
-					for _, v := range asSlice(asMap(wk)["video_list"]) {
-						vm := asMap(v)
-						title := asString(vm["title"])
-						sid := asString(vm["series_id"])
-						if title == "" {
-							continue
-						}
-						works = append(works, map[string]any{
-							"title": title, "seriesId": sid, "cover": normalizeCover(asString(vm["cover"])),
-							"copyright": asString(vm["copyright"]), "subTitle": asString(vm["sub_title"]),
-							"playCnt": toInt(vm["play_cnt"]),
-						})
-					}
-				}
+	return works
+}
+
+// parseCelebrityWorks 真人剧演员参演作品：data.works 是以 encId 为键的对象，
+// 每项挂 video_list（不是数组，直接 asSlice 会吞成空）。
+func parseCelebrityWorks(root map[string]any) []map[string]any {
+	works := []map[string]any{}
+	worksObj := asMap(asMap(root["data"])["works"])
+	keys := make([]string, 0, len(worksObj))
+	for k := range worksObj {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys) // 单键为常态；多键时定序，避免 map 迭代随机
+	for _, k := range keys {
+		for _, v := range asSlice(asMap(worksObj[k])["video_list"]) {
+			vm := asMap(v)
+			title := asString(vm["title"])
+			if title == "" {
+				continue
 			}
+			works = append(works, map[string]any{
+				"title": title, "cover": normalizeCover(asString(vm["cover"])),
+				"seriesId": asString(vm["series_id"]), "copyright": asString(vm["copyright"]),
+				"subTitle": asString(vm["sub_title"]), "playCnt": toInt(vm["play_cnt"]),
+			})
 		}
 	}
 	return works
+}
+
+func getActorWorks(uid, encID string) []map[string]any {
+	// 漫剧角色（uid）：有结果直接返回，不再叠 encId 的（原版同款）。
+	if uid != "" && regexp.MustCompile(`^\d+$`).MatchString(uid) {
+		root := castRequest("/novel/commentapi/user/profile/"+url.PathEscape(uid)+"/v1/",
+			map[string]string{"aid": "8662"}, nil)
+		if works := parseProfileWorks(root); len(works) > 0 {
+			return works
+		}
+	}
+	// 真人剧演员（encrypted_celebrity_id）
+	if encID != "" {
+		root := castRequest("/reading/user/celebrity/works/v1/", map[string]string{
+			"encrypted_celebrity_ids": encID, "offset": "0", "count": "20", "req_scene": "0",
+		}, nil)
+		return parseCelebrityWorks(root)
+	}
+	return []map[string]any{}
 }
 
 // ---------- 相关作品 ----------
@@ -768,8 +1025,8 @@ func relatedWorks(sid string) []map[string]any {
 	if err != nil {
 		return items
 	}
-	var root map[string]any
-	if json.Unmarshal(fr.Body, &root) != nil {
+	root, perr := hgParseJSONBytes(fr.Body)
+	if perr != nil {
 		return items
 	}
 	data := asMap(root["data"])
@@ -810,8 +1067,8 @@ func fetchFromHGFetch(episodeID string, album bool) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var root map[string]any
-	if json.Unmarshal(fr.Body, &root) != nil {
+	root, perr := hgParseJSONBytes(fr.Body)
+	if perr != nil {
 		return nil, fmt.Errorf("取流返回格式错误: %s", truncate(string(fr.Body), 100))
 	}
 	if msg := asString(root["error"]); msg != "" {
@@ -833,8 +1090,8 @@ func episodesFromHGFetch(seriesID string) []epEntry {
 	if err != nil {
 		return nil
 	}
-	var root map[string]any
-	if json.Unmarshal(fr.Body, &root) != nil {
+	root, perr := hgParseJSONBytes(fr.Body)
+	if perr != nil {
 		return nil
 	}
 	var eps []epEntry
@@ -948,9 +1205,13 @@ func handlePlayDirect(c *Ctx) {
 		jsonErr(c, 502, "这一集定位不到 episode_id")
 		return
 	}
+	album = album || isAlbumVid(epID) // 详情走过 album_detail 的直接按合集语义取
 	got, err := fetchFromHGFetch(epID, album)
 	if err != nil && !album {
 		got, err = fetchFromHGFetch(epID, true) // 合集语义兜底
+		if err == nil {
+			markAlbumVids([]string{epID}) // 命中后登记，下次一步到位
+		}
 	}
 	if err != nil {
 		jsonErr(c, 502, "直连取流失败: "+err.Error())
@@ -1007,9 +1268,13 @@ func handleStream(c *Ctx) {
 		jsonErr(c, 502, "定位剧集失败")
 		return
 	}
+	album = album || isAlbumVid(epID)
 	got, err := fetchFromHGFetch(epID, album)
 	if err != nil && !album {
 		got, err = fetchFromHGFetch(epID, true)
+		if err == nil {
+			markAlbumVids([]string{epID})
+		}
 	}
 	if err != nil {
 		jsonErr(c, 502, "播放取流失败: "+err.Error())

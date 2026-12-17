@@ -92,11 +92,39 @@ func (r *router) match(method, path string) (handler, map[string]string) {
 	return nil, nil
 }
 
+// allowedMethods 路径能匹配上的全部方法（405 的 Allow 头用）。
+func (r *router) allowedMethods(path string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, rt := range r.routes {
+		if seen[rt.method] {
+			continue
+		}
+		if h, _ := r.match(rt.method, path); h != nil {
+			seen[rt.method] = true
+			out = append(out, rt.method)
+		}
+	}
+	if seen[http.MethodGet] && !seen[http.MethodHead] {
+		out = append(out, http.MethodHead)
+	}
+	return out
+}
+
 func (r *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	h, params := r.match(req.Method, req.URL.Path)
+	if h == nil && req.Method == http.MethodHead {
+		// HEAD 与 GET 同路由（原版 express 的 app.get 自动应答 HEAD）：
+		// 静态文件 handler 自己抑制 body，其余 handler 的 body 由 net/http 在 HEAD 时丢弃。
+		h, params = r.match(http.MethodGet, req.URL.Path)
+	}
 	c := &Ctx{W: w, R: req, Params: params}
 	if h == nil {
-		// 未命中：若路径存在但方法不对，回 405
+		if allowed := r.allowedMethods(req.URL.Path); len(allowed) > 0 {
+			w.Header().Set("Allow", strings.Join(allowed, ", "))
+			jsonErr(c, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
 		jsonErr(c, http.StatusNotFound, "not found")
 		return
 	}

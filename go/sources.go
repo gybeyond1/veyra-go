@@ -5,7 +5,7 @@ package main
 // 输出结构沿用 Node 版字段（featured / items / homepageRecommend / homepageNewest /
 // recommend / newest / episodes[].number|url），前端数据层不用改。
 // 封面（/api/sources/:source/cover）与媒体代理（stream / play.m3u8）在 proxy_routes.go，
-// episode 下发的播放地址走那边的 issueSourceToken 令牌机制。
+// episode 下发的播放地址是那边绑账号、10 分钟过期的密封令牌（issueSourceToken）。
 
 import (
 	"bytes"
@@ -85,6 +85,7 @@ type srcProvider struct {
 	search                         func(string, int) (map[string]any, error)
 	detail                         func(string) (*srcDetail, error)
 	episode                        func(string, int) (*srcPlay, error)
+	refresh                        func(string, int) (*srcPlay, error) // 根地址签名过期时重签（黄果 AI）
 }
 
 var srcProviders = []*srcProvider{
@@ -245,14 +246,70 @@ func srcFetch(rawURL string, o srcFetchOpts) (*fetchResult, error) {
 	if method == "" {
 		method = "GET"
 	}
-	fr, err := curlFetch(rawURL, fetchOptions{
-		Method: method, Headers: headers, Body: o.Body, Proxy: proxy,
-		Timeout: timeout, MaxBytes: maxBytes, Redirects: 5,
-		// 不开 SSRF guard：provider 域名全是写死的、路径由服务端拼（id 都过正则/转义），
-		// 不是用户输入；开 guard 反而会被 fake-IP DNS（198.18/15，国内代理环境常见）误杀。
-		// Node 版元数据请求同样不走 guard，guard 只在 cover/stream 代理端点上。
-		Guard: false, Insecure: o.Insecure,
-	})
+	// 有代理可切时直连别等满：首页总预算 15s，直连挂满再切代理就已经超时了
+	effTimeout := timeout
+	if proxy == "" && srcBackendProxy() != "" && effTimeout > 7*time.Second {
+		effTimeout = 7 * time.Second
+	}
+	once := func() (*fetchResult, error) {
+		return curlFetch(rawURL, fetchOptions{
+			Method: method, Headers: headers, Body: o.Body, Proxy: proxy,
+			Timeout: effTimeout, MaxBytes: maxBytes, Redirects: 5,
+			// 不开 SSRF guard：provider 域名全是写死的、路径由服务端拼（id 都过正则/转义），
+			// 不是用户输入；开 guard 反而会被 fake-IP DNS（198.18/15，国内代理环境常见）误杀。
+			// Node 版元数据请求同样不走 guard，guard 只在 cover/stream 代理端点上。
+			Guard: false, Insecure: o.Insecure,
+		})
+	}
+	/*
+	 * CloudFront 系源站（剧果 / 黄果旧版）在部分出口上连接随机被重置：
+	 * NAS 实测单次成功率约 3/10，首页要连过好几请求，单发必挂、WebUI 直接
+	 * 「网络走丢」；APK 能播是因为详情/播放有缓存与播放器重试。原版 Node 是
+	 * keep-alive 长连接复用一条通路，Go 每请求新起 curl 就得自己扛重置：
+	 * GET 并发竞速 4 路先到先得，POST 顺序重试 4 次（登录/取址可重发）。
+	 * 只对传输层错误重试，HTTP 状态码原样返回给调用方判。
+	 */
+	var fr *fetchResult
+	var err error
+	if method == "GET" {
+		type res struct {
+			fr  *fetchResult
+			err error
+		}
+		ch := make(chan res, 4)
+		for i := 0; i < 4; i++ {
+			go func() {
+				f, e := once()
+				ch <- res{f, e}
+			}()
+		}
+		for i := 0; i < 4; i++ {
+			r := <-ch
+			if r.err == nil {
+				fr, err = r.fr, nil
+				break
+			}
+			err = r.err
+		}
+	} else {
+		for i := 0; i < 4; i++ {
+			if i > 0 {
+				time.Sleep(300 * time.Millisecond)
+			}
+			fr, err = once()
+			if err == nil {
+				break
+			}
+		}
+	}
+	if err != nil && proxy == "" {
+		// 直连全灭（CloudFront 出口重置）且管理台配了后端代理：换代理出口再打一轮。
+		// 原版 Node 靠 keep-alive 通道记忆躲重置，Go 无长连接，代理是现成的通路。
+		if bp := srcBackendProxy(); bp != "" {
+			o.Proxy = bp
+			return srcFetch(rawURL, o)
+		}
+	}
 	if err != nil && !o.Insecure && regexp.MustCompile(`(?i)SSL|certificate|CERT|self.signed`).MatchString(err.Error()) {
 		// 多域名轮换 + 共享 CDN 证书的站点（黄果 AI 等）证书名常对不上，内容本身没问题
 		o.Insecure = true
@@ -521,6 +578,50 @@ func srcWarmDetails(p *srcProvider, items []map[string]any, limit int) {
 	}()
 }
 
+/*
+ * 首屏封面预热：列表一给出去就在后台把前几张图取回来（loadSourceCover 与路由共用
+ * 同一份缓存/熔断/镜像逻辑），用户真正请求时就是内存命中。
+ * 三路并发、首张延后 400ms 起 —— 别和刚返回的列表数据抢连接。失败静默。
+ */
+func srcWarmCovers(p *srcProvider, items []map[string]any, limit int) {
+	var urls []string
+	for _, item := range items {
+		if len(urls) >= limit {
+			break
+		}
+		cover := srcStr(item["cover"])
+		if (strings.HasPrefix(cover, "http://") || strings.HasPrefix(cover, "https://")) &&
+			!containsString(urls, cover) {
+			urls = append(urls, cover)
+		}
+	}
+	if len(urls) == 0 {
+		return
+	}
+	var mu sync.Mutex
+	index := 0
+	step := func() {
+		for {
+			mu.Lock()
+			if index >= len(urls) {
+				mu.Unlock()
+				return
+			}
+			cover := urls[index]
+			index++
+			mu.Unlock()
+			loadSourceCover(p.id, cover)
+			time.Sleep(120 * time.Millisecond)
+		}
+	}
+	for lane := 0; lane < 3; lane++ {
+		go func(lane int) {
+			time.Sleep(time.Duration(400+lane*160) * time.Millisecond)
+			step()
+		}(lane)
+	}
+}
+
 func handleSourceHome(c *Ctx) {
 	if !srcGate(c) {
 		return
@@ -537,6 +638,8 @@ func handleSourceHome(c *Ctx) {
 		return
 	}
 	jsonOK(c, data)
+	// 首屏预热：App 开始画格子的同时，后端已经在把封面和前几部的分集取回来
+	srcWarmCovers(p, srcFlattenItems(data), 9)
 	srcWarmDetails(p, srcFlattenItems(data), 3)
 }
 
@@ -561,6 +664,7 @@ func handleSourceCategory(c *Ctx) {
 	}
 	jsonOK(c, data)
 	items := srcFlattenItems(data)
+	srcWarmCovers(p, items, 9)
 	if page == 1 {
 		srcWarmDetails(p, items, 3)
 	}
@@ -620,9 +724,9 @@ func handleSourceDetail(c *Ctx) {
  *   1 → 只发源站真实地址，播放器自己连，后端不代取一个字节
  *   2 → 后端经代理取流（carry=1 的原生端改为本机带局域网代理直连，下发真实地址）
  *   3 → 后端直连取流（默认，最稳）
- * Go 版媒体代理（proxy_routes.go）取流固定用 settings 的 backendProxy，
- * 令牌格式里没有逐请求代理字段，所以 net=2 的客户端代理地址只做校验/兜底判断，
- * 实际取流仍走管理台代理。
+ * 令牌里带逐请求代理（proxy_routes.go sourceMediaToken.Proxy）：
+ * net=2 用客户端传上来的代理（没传退管理台代理），mediaProxy 源（帝果）
+ * 预置管理台代理；清单/密钥/分片逐层继承同一通道。
  */
 
 const (
@@ -711,22 +815,39 @@ func handleSourceEpisode(c *Ctx) {
 	if info.UserAgent != "" {
 		headers["User-Agent"] = info.UserAgent
 	}
-	// 播放地址走现有 stream/play.m3u8 令牌机制：t=issueSourceToken(...)。
-	// 现有 handleSourcesM3U8 要求带 u 才会取清单并重写分片，所以 u/ref 一并带上；
-	// 令牌本身是 base64 JSON（含 url/ref/ua/cookie），带 u 不多泄漏任何东西。
+	/*
+	 * 有些源的「页面」和「媒体」是两套风控：帝果详情页只是让你看，真取分片时
+	 * 机房出口一律 403/超时。这类源声明 mediaProxy，令牌里直接预置管理台代理 ——
+	 * 与其让播放器先吃一次 403 再回退，不如一开始就走对的路。
+	 * 令牌代理只服务于「后端代取」的两条路（WebUI 仅代理 / 后端转发）；
+	 * 原生端仅代理带 carry=1，走本机局域网代理直连，不签令牌。
+	 */
+	managedProxy := srcBackendProxy()
+	mediaProxy := proxy
+	if p.mediaProxy && managedProxy != "" {
+		mediaProxy = managedProxy
+	}
+	// 令牌绑账号、10 分钟过期（proxy_routes.go）；播放地址只带 t，
+	// 源地址/Referer/Cookie/UA 全在密封令牌里，不下发给客户端。
 	mediaURL := func() string {
-		token := issueSourceToken(info.URL, info.Referer, info.UserAgent, info.Cookie, nil)
+		uid := ""
+		if actor := downloadActor(c); actor != nil {
+			uid = actor.UserID
+			if uid == "" {
+				uid = actor.Owner // WebUI 管理员 token
+			}
+		}
+		token := issueSourceToken(sourceMediaToken{
+			UserID: uid, URL: info.URL, Referer: info.Referer,
+			Cookie: info.Cookie, UserAgent: info.UserAgent,
+			Source: p.id, ID: id, Episode: number, Proxy: mediaProxy,
+		})
 		path := "/api/sources/play.m3u8"
 		if srcMP4RE.MatchString(info.URL) {
+			// 后缀决定播放器怎么解：mp4 挂 .m3u8 会被当 HLS 解析，直接报 manifest 错误
 			path = "/api/sources/stream"
 		}
-		q := url.Values{}
-		q.Set("t", token)
-		q.Set("u", info.URL)
-		if info.Referer != "" {
-			q.Set("ref", info.Referer)
-		}
-		return srcBaseURL(c) + path + "?" + q.Encode()
+		return srcBaseURL(c) + path + "?t=" + token
 	}
 
 	if net == srcNetDirect && p.noDirect && !carry {
@@ -1380,7 +1501,23 @@ func hjEpisode(id string, number int) (*srcPlay, error) {
 	if hit == nil || hit.EpisodeID == "" {
 		return nil, fmt.Errorf("这一集不存在")
 	}
-	status, respHeaders, body, err := hjPlayFetch(hjAPI + "/play/" + url.PathEscape(hit.EpisodeID))
+	// 同 srcFetch：CloudFront 出口随机重置，/play 单发成功率约 3/10，重试到通为止
+	var status int
+	var respHeaders http.Header
+	var body []byte
+	for i := 0; i < 6; i++ {
+		if i > 0 {
+			time.Sleep(300 * time.Millisecond)
+		}
+		proxy := ""
+		if i >= 3 {
+			proxy = srcBackendProxy()
+		}
+		status, respHeaders, body, err = hjPlayFetch(hjAPI+"/play/"+url.PathEscape(hit.EpisodeID), proxy)
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1411,10 +1548,13 @@ func hjEpisode(id string, number int) (*srcPlay, error) {
 // hjPlayFetch 单独抓 /play：curlFetch 的 parseHeaders 用 Header.Set，
 // 多条 Set-Cookie 只剩最后一条，而剧果分片要三个 CloudFront 签名 cookie 齐了才放行。
 // 这里同样走 curl，只是响应头用 Add 保留全部。
-func hjPlayFetch(rawURL string) (int, http.Header, []byte, error) {
+func hjPlayFetch(rawURL, proxy string) (int, http.Header, []byte, error) {
 	cur := rawURL
 	for hop := 0; hop < 4; hop++ {
 		args := []string{"-sS", "--max-time", "15"}
+		if proxy != "" {
+			args = append(args, "-x", proxy)
+		}
 		for k, v := range hjHeaders() {
 			args = append(args, "-H", k+": "+v)
 		}

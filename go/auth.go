@@ -70,13 +70,57 @@ func issueToken(userID string) string {
 	return t
 }
 
+// touchSession 刷新会话活跃时间：内存里立刻更新，落盘走防抖合并
+// （原版 touchSession + markDirty 同语义）。30 秒内的重复活跃不重复标脏，
+// 免得心跳/轮询把 sessions.json 写个不停；过期判定以内存值为准，不受影响。
 func touchSession(token string) {
+	if token == "" || sessionsStore == nil {
+		return
+	}
+	now := nowMs()
+	stale := false
+	sessionsStore.view(func(m *map[string]*sessionRecord) {
+		if s := (*m)[token]; s != nil && now-s.LastSeen > 30_000 {
+			stale = true
+		}
+	})
+	if !stale {
+		return
+	}
+	sessionsStore.mutate(func(m *map[string]*sessionRecord) {
+		if s := (*m)[token]; s != nil && now-s.LastSeen > 30_000 {
+			s.LastSeen = now
+		}
+	})
+}
+
+// sessionExpired 90 天不活跃即过期（原版 TOKEN_TTL_MS + 启动清理）。
+// lastSeen 缺失的老会话用 createdAt 兜底，两者都没有则不判过期（宁可放行不误踢）。
+func sessionExpired(s *sessionRecord, now int64) bool {
+	last := s.LastSeen
+	if last == 0 {
+		last = s.CreatedAt
+	}
+	return last > 0 && now-last > tokenTTLMS
+}
+
+// pruneExpiredSessions 启动时清掉过期会话（原版 pruneSessions）。
+func pruneExpiredSessions() {
+	if sessionsStore == nil {
+		return
+	}
+	now := nowMs()
+	changed := false
 	_ = sessionsStore.update(func(m *map[string]*sessionRecord) error {
-		if s := (*m)[token]; s != nil {
-			s.LastSeen = nowMs()
+		for token, s := range *m {
+			if s == nil || sessionExpired(s, now) {
+				delete(*m, token)
+				changed = true
+			}
 		}
 		return nil
 	})
+	_ = changed
 }
 
 func validUserToken(token string) *userRecord {
@@ -87,6 +131,11 @@ func validUserToken(token string) *userRecord {
 	if s == nil {
 		return nil
 	}
+	if sessionExpired(s, nowMs()) {
+		// 过期即删：不删的话它会一直留在 sessions.json 里，重启清理前每次校验都走一遍。
+		sessionsStore.mutate(func(m *map[string]*sessionRecord) { delete(*m, token) })
+		return nil
+	}
 	u := usersStore.get()[s.UserID]
 	if u == nil {
 		return nil
@@ -94,7 +143,8 @@ func validUserToken(token string) *userRecord {
 	return u
 }
 
-// auth 中间件：账号 token。
+// auth 中间件：账号 token。校验通过即刷新活跃时间——活跃用户永不过期，
+// 90 天没打开过才失效（原版 auth 里 touchSession 同语义）。
 func auth(c *Ctx) bool {
 	t := extractBearer(c.R)
 	u := validUserToken(t)
@@ -102,6 +152,7 @@ func auth(c *Ctx) bool {
 		jsonErr(c, 401, "登录已失效，请重新登录")
 		return false
 	}
+	touchSession(t)
 	c.User = u
 	c.Token = t
 	return true
@@ -133,19 +184,33 @@ func saveAdminSessions() {
 	_ = writeJSONAtomic(filepath.Join(cfg.DataDir, "admin-sessions.json"), cp)
 }
 
+var adminSessionsSavedAt int64
+
 func validAdminToken(token string, slide bool) bool {
 	if token == "" || cfg.AdminPass == "" {
 		return false
 	}
+	now := nowMs()
 	adminMu.Lock()
-	defer adminMu.Unlock()
 	exp, ok := adminSessions[token]
-	if !ok || nowMs() > exp {
+	if !ok || now > exp {
 		delete(adminSessions, token)
+		adminMu.Unlock()
 		return false
 	}
+	needSave := false
 	if slide {
-		adminSessions[token] = nowMs() + adminTTLMS
+		adminSessions[token] = now + adminTTLMS
+		// 滑动续期也要落盘（节流到 1 分钟一次）：只续内存的话后端一重启，
+		// 管理会话就按签发时的旧 expiry 过期，等于活跃管理员被踢回登录页。
+		if now-adminSessionsSavedAt > 60_000 {
+			adminSessionsSavedAt = now
+			needSave = true
+		}
+	}
+	adminMu.Unlock()
+	if needSave {
+		saveAdminSessions()
 	}
 	return true
 }
@@ -324,15 +389,26 @@ func handleLogin(c *Ctx) {
 		_ = usersStore.update(func(m *map[string]*userRecord) error { (*m)[found.ID] = found; return nil })
 	}
 	token := issueToken(found.ID)
-	// 登录清除该账号设备的撤销标记
-	devicesStore.update(func(d *devicesData) error {
-		for id, rev := range d.Revoked {
-			if rev.UserID == found.ID {
-				delete(d.Revoked, id)
+	// 登录清除该账号设备的撤销标记（没标记就不写盘，登录是热路径）
+	hasRevoked := false
+	devicesStore.view(func(d *devicesData) {
+		for _, rev := range d.Revoked {
+			if rev != nil && rev.UserID == found.ID {
+				hasRevoked = true
+				break
 			}
 		}
-		return nil
 	})
+	if hasRevoked {
+		_ = devicesStore.update(func(d *devicesData) error {
+			for id, rev := range d.Revoked {
+				if rev != nil && rev.UserID == found.ID {
+					delete(d.Revoked, id)
+				}
+			}
+			return nil
+		})
+	}
 	jsonOK(c, map[string]any{"token": token, "user": publicUser(found)})
 }
 

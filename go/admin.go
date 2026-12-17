@@ -69,6 +69,65 @@ func handleAdminUserRole(c *Ctx) {
 	jsonOK(c, map[string]any{"ok": true, "user": publicUser(u)})
 }
 
+// deleteUserCascade 删账号的全部关联数据。原版只删会话/片单/头像，
+// 设备、预约、远程存储、下载任务会变成无主孤儿：设备心跳拿旧 token 进不来，
+// 但管理台设备列表/下载总览里还挂着这个已删账号，存储里还留着他的口令。
+// 下载任务只删记录不删文件：任务目录按剧名共享（同名剧多账号共用一个目录），
+// 删目录会把别人下好的分集一起带走；文件留给管理员手动清理。
+func deleteUserCascade(id string) {
+	_ = usersStore.update(func(m *map[string]*userRecord) error { delete(*m, id); return nil })
+	_ = sessionsStore.update(func(m *map[string]*sessionRecord) error {
+		for t, s := range *m {
+			if s != nil && s.UserID == id {
+				delete(*m, t)
+			}
+		}
+		return nil
+	})
+	if libraryStore != nil {
+		_ = libraryStore.update(func(m *map[string]any) error { delete(*m, id); return nil })
+	}
+	if reservStore != nil {
+		_ = reservStore.update(func(m *map[string]any) error { delete(*m, id); return nil })
+	}
+	if devicesStore != nil {
+		_ = devicesStore.update(func(d *devicesData) error {
+			gone := map[string]bool{}
+			for devID, dev := range d.Devices {
+				if dev != nil && dev.UserID == id {
+					gone[devID] = true
+					delete(d.Devices, devID)
+				}
+			}
+			kept := d.Commands[:0]
+			for _, cmd := range d.Commands {
+				if cmd != nil && cmd.UserID != id && !gone[cmd.DeviceID] {
+					kept = append(kept, cmd)
+				}
+			}
+			d.Commands = kept
+			for devID, rev := range d.Revoked {
+				if rev != nil && rev.UserID == id {
+					delete(d.Revoked, devID)
+				}
+			}
+			return nil
+		})
+	}
+	deleteUserStorages(id)
+	if downloadsStore != nil {
+		_ = downloadsStore.update(func(d *downloadsData) error {
+			for taskID, t := range d.Tasks {
+				if t != nil && (t.Owner == id || (t.Upload != nil && t.Upload.UserID == id)) {
+					delete(d.Tasks, taskID)
+				}
+			}
+			return nil
+		})
+	}
+	_ = removeFile(cfg.DataDir + "/avatars/" + id + ".jpg")
+}
+
 func handleAdminUserDelete(c *Ctx) {
 	if !requireAdmin(c) {
 		return
@@ -78,17 +137,7 @@ func handleAdminUserDelete(c *Ctx) {
 		jsonErr(c, 404, "用户不存在")
 		return
 	}
-	_ = usersStore.update(func(m *map[string]*userRecord) error { delete(*m, id); return nil })
-	_ = sessionsStore.update(func(m *map[string]*sessionRecord) error {
-		for t, s := range *m {
-			if s.UserID == id {
-				delete(*m, t)
-			}
-		}
-		return nil
-	})
-	// 删头像
-	_ = removeFile(cfg.DataDir + "/avatars/" + id + ".jpg")
+	deleteUserCascade(id)
 	jsonOK(c, map[string]any{"ok": true})
 }
 

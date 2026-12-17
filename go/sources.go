@@ -1442,7 +1442,7 @@ func hjPlayFetch(rawURL string) (int, http.Header, []byte, error) {
 			if i := strings.Index(first, "\r\n"); i >= 0 {
 				first = first[:i]
 			}
-			if strings.Contains(first, "Connection Established") || strings.HasPrefix(first, "HTTP/1.1 100") || strings.HasPrefix(first, "HTTP/2 100") {
+			if strings.Contains(strings.ToLower(first), "connection established") || strings.HasPrefix(first, "HTTP/1.1 100") || strings.HasPrefix(first, "HTTP/2 100") {
 				body = rest
 				continue
 			}

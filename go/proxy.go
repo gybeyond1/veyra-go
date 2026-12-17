@@ -224,7 +224,7 @@ func curlFetch(targetURL string, opts fetchOptions) (*fetchResult, error) {
 				first = first[:i]
 			}
 			rest := respBody[hdrEnd+4:]
-			if strings.Contains(first, "Connection Established") || strings.HasPrefix(first, "HTTP/1.1 100") || strings.HasPrefix(first, "HTTP/2 100") {
+			if strings.Contains(strings.ToLower(first), "connection established") || strings.HasPrefix(first, "HTTP/1.1 100") || strings.HasPrefix(first, "HTTP/2 100") {
 				respBody = rest
 				continue
 			}
@@ -493,7 +493,7 @@ func readHTTPHead(br *bufio.Reader) (int, http.Header, error) {
 				hdrs.Add(strings.TrimSpace(hl[:i]), strings.TrimSpace(hl[i+1:]))
 			}
 		}
-		if status == 100 || strings.Contains(line, "Connection Established") {
+		if status == 100 || strings.Contains(strings.ToLower(line), "connection established") {
 			continue
 		}
 		return status, hdrs, nil

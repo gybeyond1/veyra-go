@@ -15,6 +15,7 @@
 set -u
 
 SIGNER_PORT="${SIGNER_PORT:-19830}"
+export SIGNER_PORT
 SIGNER_LOG=/tmp/openhongguo-signer.log
 STATE_DIR=/tmp/veyra-state
 mkdir -p "$STATE_DIR"

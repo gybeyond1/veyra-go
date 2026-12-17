@@ -156,8 +156,16 @@ func curlFetch(targetURL string, opts fetchOptions) (*fetchResult, error) {
 		if opts.Proxy != "" {
 			args = append(args, "-x", opts.Proxy)
 		}
+		hasUA := false
 		for k, v := range opts.Headers {
+			if strings.EqualFold(k, "User-Agent") {
+				hasUA = true
+			}
 			args = append(args, "-H", k+": "+v)
+		}
+		if !hasUA {
+			// 上游对 curl 默认 UA 风控/回空（红果分类页实测），统一带浏览器 UA
+			args = append(args, "-A", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
 		}
 		args = append(args, "-D", "-", "-o", "-", "-w", "\n__STATUS__%{http_code}\n__URL__%{url_effective}")
 		useMethod := method
@@ -200,15 +208,29 @@ func curlFetch(targetURL string, opts fetchOptions) (*fetchResult, error) {
 				finalURL = strings.TrimPrefix(line, "__URL__")
 			}
 		}
-		// 分离 headers 与 body：找第一个空行（\r\n\r\n）
-		hdrEnd := bytes.Index(headerBody, []byte("\r\n\r\n"))
+		// 分离 headers 与 body。经代理时 curl -D 会先吐 CONNECT 的
+		// "HTTP/1.1 200 Connection Established" 头块，再吐真实响应头；
+		// 100 Continue 同理。逐块剥掉，只认最后一块真实头。
 		hdrs := http.Header{}
-		var respBody []byte
-		if hdrEnd >= 0 {
-			parseHeaders(hdrs, headerBody[:hdrEnd])
-			respBody = headerBody[hdrEnd+4:]
-		} else {
-			respBody = headerBody
+		respBody := headerBody
+		for {
+			hdrEnd := bytes.Index(respBody, []byte("\r\n\r\n"))
+			if hdrEnd < 0 {
+				break
+			}
+			block := respBody[:hdrEnd]
+			first := string(block)
+			if i := strings.Index(first, "\r\n"); i >= 0 {
+				first = first[:i]
+			}
+			rest := respBody[hdrEnd+4:]
+			if strings.Contains(first, "Connection Established") || strings.HasPrefix(first, "HTTP/1.1 100") || strings.HasPrefix(first, "HTTP/2 100") {
+				respBody = rest
+				continue
+			}
+			parseHeaders(hdrs, block)
+			respBody = rest
+			break
 		}
 		// 重定向
 		if status >= 300 && status < 400 {
@@ -374,8 +396,15 @@ func curlStream(w http.ResponseWriter, r *http.Request, targetURL string, opts f
 		if opts.Proxy != "" {
 			args = append(args, "-x", opts.Proxy)
 		}
+		hasUA := false
 		for k, v := range opts.Headers {
+			if strings.EqualFold(k, "User-Agent") {
+				hasUA = true
+			}
 			args = append(args, "-H", k+": "+v)
+		}
+		if !hasUA {
+			args = append(args, "-A", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
 		}
 		args = append(args, cur)
 		ctx := r.Context()
@@ -464,7 +493,7 @@ func readHTTPHead(br *bufio.Reader) (int, http.Header, error) {
 				hdrs.Add(strings.TrimSpace(hl[:i]), strings.TrimSpace(hl[i+1:]))
 			}
 		}
-		if status == 100 {
+		if status == 100 || strings.Contains(line, "Connection Established") {
 			continue
 		}
 		return status, hdrs, nil

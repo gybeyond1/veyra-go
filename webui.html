@@ -1959,7 +1959,7 @@ async function openClientDownload() {
   // 下载客户端只在登录页提供：登录后不弹，登录前点击的待弹状态也不带进系统
   if ($('#auth-overlay').hidden) return;
   let enabled = null, github = {};
-  try { const d = await api('/api/app/download-channels', { token: '' }); enabled = d.channels; github = d.github || {}; } catch { /* 读不到就全走后端，后端会跳转直链 */ }
+  try { const d = await api('/api/app/download-channels', { token: '', timeout: 3000 }); enabled = d.channels; github = d.github || {}; } catch { /* 读不到就全走后端，后端会跳转直链 */ }
   if ($('#auth-overlay').hidden) return; // 等接口期间已登录：放弃弹出
   const CLI_DL_ICONS = {
     'phone': '<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><line x1="10.5" y1="18.5" x2="13.5" y2="18.5"/>',

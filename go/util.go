@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -161,6 +162,20 @@ func asMap(v any) map[string]any {
 func asSlice(v any) []any {
 	if a, ok := v.([]any); ok {
 		return a
+	}
+	// 内部构造的 typed slice（如 []map[string]any）也要认：
+	// cgHome 把 cgCategory 的 items 再过 cgCardSlice 时曾被这里吞成空，
+	// 首页 recommend/newest 有数据但 items/homepageRecommend 全空。
+	if v == nil {
+		return nil
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[i] = rv.Index(i).Interface()
+		}
+		return out
 	}
 	return nil
 }

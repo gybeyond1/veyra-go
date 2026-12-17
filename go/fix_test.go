@@ -127,3 +127,20 @@ func TestCurlStreamRelativeRedirect(t *testing.T) {
 		t.Fatalf("流式转发错: code=%d bytes=%d", rec.Code, rec.Body.Len())
 	}
 }
+
+func TestRouterEmbeddedParam(t *testing.T) {
+	r := newRouter()
+	r.GET("/login-poster-:n.jpg", func(c *Ctx) {})
+	h, params := r.match("GET", "/login-poster-3.jpg")
+	if h == nil || params["n"] != "3" {
+		t.Fatalf("embedded param match failed: %v %v", h, params)
+	}
+}
+
+func TestAsSliceTyped(t *testing.T) {
+	in := []map[string]any{{"title": "a"}, {"title": "b"}}
+	out := cgCardSlice(in)
+	if len(out) != 2 || out[1]["title"] != "b" {
+		t.Fatalf("typed slice swallowed: %v", out)
+	}
+}

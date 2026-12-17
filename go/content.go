@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"regexp"
 	"sort"
@@ -829,7 +830,11 @@ func cgFetch(target string, timeoutMS int) string {
 		Proxy:   proxy,
 	})
 	if err != nil {
+		log.Printf("[content] 抓取失败 %s: %v", target, err)
 		return ""
+	}
+	if body == "" {
+		log.Printf("[content] 抓取回空 %s", target)
 	}
 	return body
 }

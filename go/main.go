@@ -131,6 +131,7 @@ func registerRoutes(r *router) {
 	registerContentRoutes(r)
 	registerHongguoRoutes(r)
 	registerProxyRoutes(r)
+	registerSourcesRoutes(r)
 	registerDownloadRoutes(r)
 	registerStorageRoutes(r)
 	registerUpdateRoutes(r)

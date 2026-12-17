@@ -434,8 +434,36 @@ func updGithubURL(ch, format string, rel updRelease, tag string) string {
 	return updFallbackURL
 }
 
+// updLatestCachedFast 请求路径专用：只读缓存，过期就后台刷新，绝不让
+// GitHub 不可达（curl exit 28 超时 20s）堵住下载弹窗/直链跳转。
+var updRefreshMu sync.Mutex
+var updRefreshing bool
+
+func updLatestCachedFast() (updRelease, error) {
+	updCacheMu.Lock()
+	rel, at := updCacheRel, updCacheAt
+	updCacheMu.Unlock()
+	if rel.TagName == "" || nowMs()-at >= 5*60*1000 {
+		updRefreshMu.Lock()
+		if !updRefreshing {
+			updRefreshing = true
+			go func() {
+				_, _ = updLatestCached()
+				updRefreshMu.Lock()
+				updRefreshing = false
+				updRefreshMu.Unlock()
+			}()
+		}
+		updRefreshMu.Unlock()
+	}
+	if rel.TagName == "" {
+		return updRelease{}, fmt.Errorf("latest 缓存未就绪")
+	}
+	return rel, nil
+}
+
 func updGithubForRequest(ch, format string) string {
-	rel, err := updLatestCached()
+	rel, err := updLatestCachedFast()
 	tag := ""
 	if err == nil {
 		tag = rel.TagName
@@ -864,7 +892,7 @@ func handleAppDownloadChannels(c *Ctx) {
 	}
 	github := map[string]string{}
 	if len(disabled) > 0 {
-		rel, _ := updLatestCached()
+		rel, _ := updLatestCachedFast()
 		tag := rel.TagName
 		if tag == "" {
 			updMu.RLock()
@@ -1077,7 +1105,7 @@ func handleClientDownload(c *Ctx) {
 	}
 
 	// ② 本地没有：302 到 GitHub 最新发布的对应资产。
-	rel, err := updLatestCached()
+	rel, err := updLatestCachedFast()
 	if err == nil {
 		for i := range rel.Assets {
 			a := &rel.Assets[i]

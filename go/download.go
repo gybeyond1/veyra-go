@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -348,7 +349,7 @@ func createDownloadTask(actor *actorInfo, body map[string]any, upload *uploadSta
 
 func curlDownload(target, dest string) error {
 	args := []string{
-		"-fL", "-sS", "--retry", "2", "--retry-delay", "1", "--max-time", "3600",
+		"-fL", "-sS", "--retry", "2", "--retry-delay", "1", "--connect-timeout", "15", "--max-time", "3600",
 		"-A", "Mozilla/5.0", "-e", "https://hongguoduanju.com/", "-o", dest, target,
 	}
 	cmd := exec.Command("curl", args...)
@@ -495,13 +496,27 @@ func runDownload(id string) {
 		// 红果源且未带播放地址：用 seriesId + 集号解析 episode_id，再取流。
 		if u == "" && (source == "hongguo" || source == "huangguo") {
 			epID := resolveEpisodeID("", seriesID, strconv.Itoa(idx), title)
-			if epID != "" {
-				if got, err := fetchFromHGFetch(epID, true); err == nil {
+			if epID == "" {
+				log.Printf("[download] 第%d集定位不到 episode_id series=%s title=%s", idx, seriesID, title)
+			} else {
+				// 普通短剧 album=false，合集才 album=true；顺序与 Node downloader 一致，
+				// 只试 album=true 时普通剧取流回空、整集无地址（实测只建文件夹不下载）。
+				for _, album := range []bool{false, true} {
+					got, err := fetchFromHGFetch(epID, album)
+					if err != nil {
+						log.Printf("[download] 第%d集取流失败 album=%v: %v", idx, album, err)
+						continue
+					}
+					if asString(got["url"]) == "" {
+						log.Printf("[download] 第%d集取流回空 album=%v", idx, album)
+						continue
+					}
 					u = asString(got["url"])
 					key = asString(got["key"])
 					for _, a := range asSlice(got["altUrls"]) {
 						alts = append(alts, asString(a))
 					}
+					break
 				}
 			}
 		}
@@ -529,7 +544,7 @@ func runDownload(id string) {
 		candidates := append([]string{u}, alts...)
 		for _, cand := range candidates {
 			if cand == "" {
-				return
+				continue
 			}
 			if dlErr = curlDownload(cand, targetPath); dlErr == nil {
 				break

@@ -60,6 +60,25 @@ func (r *router) match(method, path string) (handler, map[string]string) {
 					params[p[1:]] = segs[i]
 					continue
 				}
+				if idx := strings.Index(p, ":"); idx > 0 {
+					// 段内参数，如 login-poster-:n.jpg
+					if pass == 0 {
+						ok = false
+						break
+					}
+					rest := p[idx+1:]
+					name, suffix := rest, ""
+					if j := strings.Index(rest, "."); j >= 0 {
+						name, suffix = rest[:j], rest[j:]
+					}
+					seg := segs[i]
+					if !strings.HasPrefix(seg, p[:idx]) || !strings.HasSuffix(seg, suffix) || len(seg) <= idx+len(suffix) {
+						ok = false
+						break
+					}
+					params[name] = seg[idx : len(seg)-len(suffix)]
+					continue
+				}
 				if p != segs[i] {
 					ok = false
 					break
